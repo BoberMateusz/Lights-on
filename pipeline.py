@@ -164,7 +164,10 @@ class EmergencyPipeline:
             # Same migające komórki nie wystarczą.
             # Musi istnieć konkretna wykryta plama światła.
             if not v.lamps:
-                item[1] = 0.47
+                # p == 0.5 = za mało historii, żeby cokolwiek ocenić: to BRAK dowodu,
+                # a nie dowód przeciw (wcześniej każde nowe auto zaczynało od minusa)
+                if p != 0.5:
+                    item[1] = 0.47
                 v.blink_cells = []
                 continue
 

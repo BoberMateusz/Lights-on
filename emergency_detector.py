@@ -30,28 +30,31 @@ from pipeline import EmergencyPipeline
 
 class LightBlinkDetector:
     def __init__(self, fps=30.0, window_seconds=1.5, grid=(6, 6),
-                 v_min=190, s_min=100,
+                 v_min=150, s_min=70, red_h=14,
                  min_lit=0.02, min_amp=0.03, min_hz=1.0, max_hz=8.0,
                  min_blob_area=4, min_depth=0.5,
                  min_history_s=0.5, min_box_w=32,
-                 p_red_only=0.47, p_single=0.60,
-                 top_margin=0.25, blue_h=(80, 150), min_cycles=2,
+                 p_red_only=0.50, p_single=0.505,
+                 top_margin=0.25, blue_h=(90, 135), min_cycles=2,
                  s_min_blue=80, v_min_blue=200,
                  p_blue_multi=0.80, tophat=20, tophat_k=0.3):
         """
         min_history_s - po ilu sekundach historii zaczynamy decydować (wcześniej 1.5 s)
-        p_red_only    - ocena, gdy miga TYLKO czerwony. Domyślnie 0.5 = brak dowodu,
+        p_red_only    - ocena, gdy miga TYLKO czerwony. Domyślnie 0.5 = brak dowodu (nie karzemy
+                        radiowozu, gdy w danym oknie widać tylko jego tylne światła),
                         bo w Europie sygnały uprzywilejowane są niebieskie, a migający
                         czerwono-pomarańczowy to zwykle kierunkowskaz albo awaryjne
                         (pomarańcz w nocy przepala się do czerwonego). Dla USA podnieś.
         p_single      - ocena, gdy miga tylko JEDNA niebieska komórka. Belka/lampy
                         radiowozu prawie zawsze zajmują kilka komórek (lewa/prawa
                         lampa), a pojedyncza migocząca plamka to często latarnia
-                        w tle - słabszy dowód, auto potwierdza się wolniej
+                        w tle (apteka, neon, odbicie). 0.505 = sama NIE potwierdzi auta
+                        (stan ustalony dowodów: logit(p)/(1-decay^3) < on_thr), tylko
+                        dokłada się do innych dowodów
         min_box_w     - minimalna szerokość boxa (px); mniejsze auta są za małe,
                         żeby wiarygodnie ocenić światła - nie liczymy ich wcale
-        blue_h        - zakres odcienia niebieskiego (H w OpenCV, 0-179). 80-150 obejmuje
-                        turkusowy środek lampy w nocy (~80-95) i fioletowe diody LED (~135-150)
+        blue_h        - zakres odcienia niebieskiego (H w OpenCV, 0-179). Od 90, bo 80-90 to
+                        turkus/zieleń animowanych krzyży aptek; do 135, bo wyżej fiolet neonów
         s_min_blue,
         v_min_blue    - progi nasycenia/jasności TYLKO dla niebieskiego (łagodniejsze niż
                         dla czerwonego): niebieska lampa ma przepalony, blady środek,
@@ -69,8 +72,9 @@ class LightBlinkDetector:
                         prawie gaśnie (~1.0); stałe światło z drganiem boxa ~0.1
         min_blob_area - minimalne pole (px) plamy światła, mniejsze = szum
         grid     - (wiersze, kolumny) siatki, na którą dzielimy box
-        v_min    - minimalna jasność piksela (V w HSV), żeby uznać go za światło
-        s_min    - minimalne nasycenie (S), żeby uznać go za kolorowy
+        v_min    - minimalna jasność piksela (V w HSV) czerwonego światła
+        s_min    - minimalne nasycenie (S) czerwonego światła
+        red_h    - czerwony to odcień H w 0..red_h oraz 180-red_h..180 (OpenCV: H 0-180)
         min_lit  - ułamek pikseli komórki, od którego komórka "ma światło"
         min_amp  - minimalna zmiana sygnału komórki w oknie, poniżej = szum
         """
@@ -78,6 +82,7 @@ class LightBlinkDetector:
         self.buffer_size = max(4, int(fps * window_seconds))
         self.grid = grid
         self.v_min, self.s_min = v_min, s_min
+        self.red_h = red_h
         self.min_lit, self.min_amp = min_lit, min_amp
         self.min_hz, self.max_hz = min_hz, max_hz
         self.min_blob_area = min_blob_area
@@ -99,11 +104,11 @@ class LightBlinkDetector:
     def masks(self, bgr):
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
-        # Czerwony - szerszy zakres odcienia, niższe progi S i V.
+        # Czerwony - szerszy zakres odcienia (0..red_h i 180-red_h..180), niższe progi S i V.
         # Uwaga: może wykrywać więcej zwykłych czerwonych świateł.
         red = (
-                cv2.inRange(hsv, (0, 70, 150), (14, 255, 255)) |
-                cv2.inRange(hsv, (166, 70, 150), (180, 255, 255))
+                cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.red_h, 255, 255)) |
+                cv2.inRange(hsv, (180 - self.red_h, self.s_min, self.v_min), (180, 255, 255))
         )
 
         # Niebieski - dotychczasowe ustawienia
@@ -265,19 +270,95 @@ class LightBlinkDetector:
         else:
             p = self.p_red_only                            # miga tylko czerwony
 
-        # stabilne boxy lamp: plamy z całego okna, które leżały w migających komórkach
+
+        # --- Weryfikacja stabilności położenia fizycznych blobów
         x1, y1, x2, y2 = box
         bw, bh = x2 - x1, y2 - y1
+
         lamps = []
+
+        # Maksymalne przesunięcie środka lampy w układzie
+        # znormalizowanego boxa pojazdu.
+        # 0.045 = 4.5% szerokości/wysokości boxa.
+        max_center_shift = 0.045
+
         for i, j, key, hz in blink_cells:
-            sel = [b for fb in blob_hist for b in fb if b[4] == key
-                   and min(rows - 1, int((b[1] + b[3]) / 2 * rows)) == i
-                   and min(cols - 1, int((b[0] + b[2]) / 2 * cols)) == j]
-            if sel:
-                lamps.append((int(x1 + min(b[0] for b in sel) * bw),
-                              int(y1 + min(b[1] for b in sel) * bh),
-                              int(x1 + max(b[2] for b in sel) * bw),
-                              int(y1 + max(b[3] for b in sel) * bh), key, hz))
+
+            # Zbieramy osobno bloby z każdej klatki.
+            candidates = []
+
+            for frame_idx, frame_blobs in enumerate(blob_hist):
+                for b in frame_blobs:
+                    if b[4] != key:
+                        continue
+
+                    cx = (b[0] + b[2]) / 2
+                    cy = (b[1] + b[3]) / 2
+
+                    cell_i = min(rows - 1, int(cy * rows))
+                    cell_j = min(cols - 1, int(cx * cols))
+
+                    if cell_i == i and cell_j == j:
+                        candidates.append(
+                            (frame_idx, b, cx, cy)
+                        )
+
+            if not candidates:
+                continue
+
+            # Szukamy grupy blobów pojawiających się
+            # w podobnym miejscu w kolejnych klatkach.
+            best_group = []
+
+            for seed in candidates:
+                group = []
+                used_frames = set()
+
+                for candidate in candidates:
+                    frame_idx, b, cx, cy = candidate
+
+                    if frame_idx in used_frames:
+                        continue
+
+                    distance = (
+                        (cx - seed[2]) ** 2 +
+                        (cy - seed[3]) ** 2
+                    ) ** 0.5
+
+                    if distance <= max_center_shift:
+                        group.append(candidate)
+                        used_frames.add(frame_idx)
+
+                if len(group) > len(best_group):
+                    best_group = group
+
+            # Jednorazowa plama lub niestabilne odbicie
+            # nie wystarcza do uznania lampy.
+            if len(best_group) < 2:
+                continue
+
+            # Box stabilnej plamy światła.
+            selected = [item[1] for item in best_group]
+
+            lx1 = min(b[0] for b in selected)
+            ly1 = min(b[1] for b in selected)
+            lx2 = max(b[2] for b in selected)
+            ly2 = max(b[3] for b in selected)
+
+            lamps.append((
+                int(x1 + lx1 * bw),
+                int(y1 + ly1 * bh),
+                int(x1 + lx2 * bw),
+                int(y1 + ly2 * bh),
+                key,
+                hz
+            ))
+
+        # Jeśli nie ma stabilnego fizycznego źródła światła,
+        # nie traktujemy samego migania komórek jako mocnego dowodu.
+        if not lamps:
+            p = 0.47
+
         return p, lamps, blink_cells
 
 
@@ -361,27 +442,91 @@ class IouTracker:
         return out
 
 
-def team_boxes(result, team, iou_tracker, frame_shape):
-    """Wynik detektora zespołu (detect_video.VehicleDetector) -> {track_id: box}.
+def _own_car(x1, y1, x2, y2, W, H):
+    """Box własnego auta (maska, deska rozdzielcza widoczna w kadrze), a nie pojazd na drodze:
+    - cały box w dolnej ćwierci kadru (prawdziwe auto tak blisko sięgałoby wyżej), albo
+    - box szeroki i dochodzący do samego dołu kadru."""
+    return y1 >= 0.75 * H or (y2 >= 0.93 * H and x2 - x1 >= 0.4 * W)
 
-    1. Pomijamy boxy "dryfujące": tracker zespołu przez 15 klatek trzyma stary box
-       auta, którego detektor już nie widzi. Taki box stoi w miejscu, a obraz pod nim
-       się przesuwa - kolorowe światła z tła przechodzą przez komórki i wygląda to
-       jak miganie.
-    2. Pomijamy maskę własnego auta (kamera samochodowa): szeroki box przy dolnej
-       krawędzi kadru. Na masce odbijają się światła radiowozu przed nami.
-    3. ID nadaje nasz IouTracker bez względu na klasę. Tracker zespołu łączy tylko
-       boxy tej samej klasy, a YOLO często zmienia klasę vana (car/bus/truck) -
-       każda zmiana to nowe ID i utrata historii migania.
+
+def team_boxes(result, team, iou_tracker, frame_shape):
+    """Konwertuje wynik VehicleDetector na {track_id: box}.
+
+    Obsługiwane formaty:
+    - dict z kluczem 'vehicles' i detekcjami zawierającymi 'bbox'
+    - lista słowników z kluczem 'bbox'
+    - tablica NumPy Nx4 lub NxM, gdzie pierwsze 4 kolumny to x1,y1,x2,y2
+
+    ID nadaje własny IouTracker.
     """
     H, W = frame_shape[:2]
-    if isinstance(result, dict):                       # wersja z maina
-        dets = [d for d in result["vehicles"]
-                if team.tracker.tracks.get(d.get("track_id"), {}).get("missed", 0) == 0]
-    else:                                              # starsza wersja: lista detekcji
-        dets = result
-    boxes = [d["bbox"] for d in dets
-             if not (d["bbox"][3] >= 0.97 * H and d["bbox"][2] - d["bbox"][0] >= 0.4 * W)]
+    boxes = []
+
+    # Wariant: słownik zwrócony przez nowszą wersję detektora
+    if isinstance(result, dict):
+        dets = result.get("vehicles", [])
+
+        for d in dets:
+            if not isinstance(d, dict):
+                continue
+
+            # Pomijamy boxy, których tracker zespołu nie widział w tej klatce
+            track_id = d.get("track_id")
+            tracks = getattr(getattr(team, "tracker", None), "tracks", {})
+            if track_id is not None and isinstance(tracks, dict):
+                track = tracks.get(track_id)
+                if track is not None:
+                    missed = track.get("missed", 0) if isinstance(track, dict) else 0
+                    if missed != 0:
+                        continue
+
+            bbox = d.get("bbox")
+            if bbox is None or len(bbox) < 4:
+                continue
+
+            x1, y1, x2, y2 = map(float, bbox[:4])
+            if not _own_car(x1, y1, x2, y2, W, H):
+                boxes.append((x1, y1, x2, y2))
+
+    # Wariant: tablica NumPy lub lista detekcji
+    else:
+        if isinstance(result, np.ndarray):
+            arr = result
+        else:
+            try:
+                arr = np.asarray(result)
+            except (TypeError, ValueError):
+                arr = np.empty((0, 0))
+
+        if arr.size == 0:
+            dets = []
+        elif arr.ndim == 1:
+            dets = [arr]
+        elif arr.ndim == 2:
+            dets = list(arr)
+        else:
+            raise ValueError(
+                f"Nieobsługiwany kształt wyniku team.process_frame(): {arr.shape}"
+            )
+
+        for d in dets:
+            if isinstance(d, dict):
+                bbox = d.get("bbox")
+                if bbox is None or len(bbox) < 4:
+                    continue
+                x1, y1, x2, y2 = map(float, bbox[:4])
+
+            else:
+                d = np.asarray(d).reshape(-1)
+                if len(d) < 4:
+                    continue
+
+                # Zakładamy format [x1, y1, x2, y2, ...]
+                x1, y1, x2, y2 = map(float, d[:4])
+
+            if not _own_car(x1, y1, x2, y2, W, H):
+                boxes.append((x1, y1, x2, y2))
+
     return iou_tracker.update(boxes)
 
 
@@ -504,7 +649,8 @@ def main():
                 t0 = time.perf_counter()
                 # kopia: detektor zespołu rysuje swoje ramki na klatce, którą dostaje,
                 # a te kolorowe ramki zepsułyby analizę kolorów świateł
-                _, result = team.process_frame(frame.copy())
+                _, result, _ = team.process_frame(frame.copy())   # (klatka, stats, detekcje)
+
                 yolo_boxes = team_boxes(result, team, iou_tracker, frame.shape)
                 t_det_now = time.perf_counter() - t0
                 t_yolo = 0.9 * t_yolo + 0.1 * t_det_now if t_yolo else t_det_now
