@@ -203,40 +203,26 @@ class LightBlinkDetector:
         return 0.0
 
     def observe(self, frame, box):
-        """
-        Zwraca obserwację z pojedynczej klatki:
-        r, b, w - mapy komórek siatki (wiersze, kolumny) dla czerwonego, niebieskiego i białego stroboskopu
-        blobs   - znormalizowane plamy światła [(x1, y1, x2, y2, 'r'/'b'/'w')]
-        box     - analizowany prostokąt z marginesem dachowym
-        """
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
-        if box is not None and self.top_margin:
-            x1, y1, x2, y2 = box
-            box = (x1, y1 - self.top_margin * (y2 - y1), x2, y2)
-        crop, box = self._crop(frame, box)
+
+        x1, y1, x2, y2 = map(int, box) if box is not None else (0, 0, frame.shape[1], frame.shape[0])
+        bw, bh = x2 - x1, y2 - y1
+
+        # KLUCZOWE: Analizujemy wyłącznie górną część pojazdu (belka/podszybie),
+        # żeby odrzucić dolne światła stopu, hamowania i kierunkowskazy zwykłych aut!
+        if box is not None:
+            roof_y2 = y1 + int(bh * 0.48)  # tylko górne ~48% auta
+            crop = frame[y1:roof_y2, x1:x2]
+            analyzed_box = (x1, y1, x2, roof_y2)
+        else:
+            crop, analyzed_box = frame, (0, 0, frame.shape[1], frame.shape[0])
+
         rows, cols = self.grid
         if crop.shape[0] < rows or crop.shape[1] < cols:
             return None
 
-        bw, bh = box[2] - box[0], box[3] - box[1]
         red, blue, white = self.masks(crop)
-
-        blobs = [
-            (x1 / bw, y1 / bh, x2 / bw, y2 / bh, key)
-            for key, mask in (("r", red), ("b", blue), ("w", white))
-            if cv2.countNonZero(mask)
-            for x1, y1, x2, y2 in self._blobs(mask)
-        ]
-
-        return {
-            "r": self._cells(red),
-            "b": self._cells(blue),
-            "w": self._cells(white),
-            "blobs": blobs,
-            "box": box,
-        }
-
     def assess(self, r_hist, b_hist, blob_hist, box, w_hist=None):
         """
         Ocena okna czasowego z obsługą wzorców EU i USA.
@@ -540,6 +526,7 @@ def select_and_track(frame):
     tracker = create_tracker()
     tracker.init(frame, (x, y, w, h))
     return tracker
+
 
 
 def main():

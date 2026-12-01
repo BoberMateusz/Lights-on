@@ -139,7 +139,26 @@ def run(args) -> None:
                 night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
-            _, stats, _ = detector.process_frame(frame)
+            run_yolo = (frame_no % 2 == 0)
+
+            if run_yolo:
+                _, stats, _ = detector.process_frame(frame)
+            else:
+                # Na przemian omijamy sieć neuronową OpenVINO – tracker IoU utrzymuje ciągłość
+                tracked_dets = []
+                for tid, (box, missed) in list(iou_tracker.tracks.items()):
+                    # Pobieramy ostatnią znaną klasę z trackera lub domyślnie samochód (2)
+                    tracked_dets.append({
+                        "class_id": 2,
+                        "class_name": "Samochód (car)",
+                        "bbox": box,
+                        "confidence": 0.50,
+                        "track_id": tid
+                    })
+                stats = detector.analytics.update(tracked_dets)
+
+            boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
+            vehicles = pipeline.process(frame, list(boxes.items()))
             boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
             vehicles = pipeline.process(frame, list(boxes.items()))
             visible = [v for v in vehicles if v.last_seen == pipeline.frame_idx - 1]

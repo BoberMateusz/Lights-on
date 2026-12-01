@@ -31,12 +31,17 @@ TRACKER_ALPHA = 0.60
 TRACKER_GHOST_CONFIDENCE = 0.50
 
 # =========================================================================
-# 4. LIGHT & STROBE ANALYSIS (LightBlinkDetector - Core+Halo + FFT + USA/EU)
+# 4. LIGHT & STROBE ANALYSIS (LightBlinkDetector)
 # =========================================================================
-WINDOW_SECONDS = 1.5                             # Długość okna czasowego analizy błysków (w sekundach)
-GRID_SIZE = (6, 8)                               # Gęstsza siatka (wiersze, kolumny) dla lepszej separacji lewa/prawa
-TOP_MARGIN = 0.22                                # Margines rozszerzenia ramki w górę (dla belki świetlnej na dachu)
-MIN_BOX_WIDTH_PX = 28                            # Obniżony minimalny rozmiar auta (px), aby łapać pojazdy z dalsza
+WINDOW_SECONDS = 1.2                             # Nieco krótsze okno = szybsza reakcja
+GRID_SIZE = (4, 6)                               # Lżejsza siatka (mniej obliczeń, szybciej)
+TOP_MARGIN = 0.15                                # Margines nad autem
+ROOF_ONLY_ANALYSIS = True                        # ANALIZUJEMY TYLKO GÓRNĄ CZĘŚĆ AUTA (odcina stop/hamulec na dole!)
+ROOF_HEIGHT_RATIO = 0.45                         # Górne 45% wysokości auta to strefa kogutów/belek
+
+MIN_BOX_WIDTH_PX = 32                            # Pomijamy mikroskopijne auta z daleka
+MIN_DEPTH = 0.55                                 # WYMAGANA GŁĘBOKOŚĆ MIGANIA: światło stopu świeci ciągle (~0.1), kogut musi przygasać!
+MIN_AMPLITUDE = 0.04                             # Wyższy próg amplitudy odrzuca drgania i słabe odblaski
 
 # Progi kolorów HSV (złagodzone pod przepalone LED-y i gorsze kamery)
 RED_HSV_LO1 = (0, 55, 145)
