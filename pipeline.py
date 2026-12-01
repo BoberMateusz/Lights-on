@@ -2,11 +2,11 @@
 Stan aut i decyzja "pojazd uprzywilejowany".
 
 Dla każdej klatki:
-  1. observe()  - analizator mierzy światła w boxie auta (jedna klatka)
-  2. historia   - pomiar trafia do obiektu Vehicle (okno ~1.5 s)
-  3. assess()   - analizator ocenia okno -> p(miga)
-  4. dowody     - p zamieniane na log-odds i dodawane do dowodów auta (stare wygasają)
-  5. histereza  - UNKNOWN -> CONFIRMED przy evidence > on_thr,
+1. observe()  - analizator mierzy światła w boxie auta (jedna klatka)
+2. historia   - pomiar trafia do obiektu Vehicle (okno ~1.5 s)
+3. assess()   - analizator ocenia okno -> p(miga)
+4. dowody     - p zamieniane na log-odds i dodawane do dowodów auta (stare wygasają)
+5. histereza  - UNKNOWN -> CONFIRMED przy evidence > on_thr,
                   CONFIRMED -> UNKNOWN dopiero przy evidence < off_thr
 """
 import math
@@ -37,6 +37,7 @@ class Vehicle:
     first_seen: int = 0
     last_seen: int = 0
     prior_lo: float = 0.0            # log-odds priora (jak często auto jest uprzywilejowane)
+    consecutive_valid_frames: int = 0 # licznik ciągłości klatek stroboskopu
 
     def __post_init__(self):
         self.r_hist = RingBuffer(self.maxlen, self.grid)
@@ -50,12 +51,7 @@ class Vehicle:
 
     @property
     def confidence(self):
-        """Pewność, że auto jest uprzywilejowane (0..1) = prior + zebrane dowody.
-        Twierdzenie Bayesa w log-odds: log-odds(po) = log-odds(prior) + suma dowodów.
-        Nowe auto bez dowodów ma pewność = prior (np. 5%), a nie 50%.
-        To WYNIK, nie skalibrowane prawdopodobieństwo: sąsiednie klatki nie są
-        niezależne, więc dowody są przeszacowane - porównuj auta między sobą,
-        nie traktuj 90% jako "myli się 1 raz na 10"."""
+        """Pewność, że auto jest uprzywilejowane (0..1) = prior + zebrane dowody."""
         return 1 / (1 + math.exp(-(self.evidence + self.prior_lo)))
 
     @property
@@ -102,19 +98,16 @@ def _inside(pt, b):
 
 
 class EmergencyPipeline:
-    def __init__(self, analyzer, fps=30.0, decay=0.99, l_min=-3.0, l_max=6.0,
-                 on_thr=2.2, off_thr=1.0, max_missing_s=1.0, assess_every=3, prior=0.05):
+    def __init__(self, analyzer, fps=30.0, decay=0.95, l_min=-3.0, l_max=6.0,
+                 on_thr=2.2, off_thr=1.0, max_missing_s=0.2, assess_every=3, prior=0.05):
         """
-        decay    - ile dowodu zostaje po każdej klatce (0.99 -> wygasa w ~1-2 s)
-        l_min/max - granice dowodów; l_min nie pozwala zakopać się zbyt głęboko w minusie
-        on_thr   - próg wejścia w CONFIRMED (log-odds 3 ~ p 0.95)
-        off_thr  - próg wyjścia z CONFIRMED (log-odds 1 ~ p 0.73)
-        max_missing_s - po ilu sekundach niewidzenia usuwamy auto
-        prior    - zakładany odsetek aut uprzywilejowanych wśród wszystkich; wchodzi tylko
-                   do confidence (stan CONFIRMED zależy od samych dowodów). Przy 0.05
-                   próg on_thr=3 odpowiada pewności ~51%, a l_max=6 ~95%
-        assess_every - ocena okna co N klatek (obserwacja i tak w każdej klatce).
-                       Wzór migania nie zmienia się w 33 ms, a ocena to połowa kosztu.
+        decay    - ile dowodu zostaje po każdej klatce (0.95 -> szybkie wygaszanie)
+        l_min/max - granice dowodów
+        on_thr   - próg wejścia w CONFIRMED
+        off_thr  - próg wyjścia z CONFIRMED
+        max_missing_s - po ilu sekundach niewidzenia usuwamy auto (domyślnie krótko 0.2s)
+        prior    - zakładany odsetek aut uprzywilejowanych
+        assess_every - ocena okna co N klatek.
         """
         self.an = analyzer
         self.decay, self.l_min, self.l_max = decay, l_min, l_max
@@ -124,14 +117,21 @@ class EmergencyPipeline:
         self.prior_lo = logit(prior)
         self.vehicles = {}           # track_id -> Vehicle
         self.frame_idx = 0
+        self.fps = fps
 
     def process(self, frame, detections):
         """
         frame      - klatka BGR
-        detections - [(track_id, box)], box = (x1, y1, x2, y2) albo None (cała klatka)
-        Zwraca listę wszystkich aut (także niewidocznych w tej klatce, ale jeszcze
-        nieusuniętych - sprawdź v.last_seen == pipeline.frame_idx - 1).
+        detections - [(track_id, box)], box = (x1, y1, x2, y2)
+        Zwraca listę wszystkich aut.
         """
+        active_ids = {tid for tid, _ in detections}
+
+        # --- A/D: Natychmiastowe usuwanie aut, których nie ma w bieżących detekcjach (brak duchów)
+        for tid in list(self.vehicles.keys()):
+            if tid not in active_ids:
+                del self.vehicles[tid]
+
         # --- A: obserwacja + ocena okna dla każdego auta
         scored = []
         for tid, box in detections:
@@ -149,26 +149,23 @@ class EmergencyPipeline:
             v.r_hist.append(obs["r"])
             v.b_hist.append(obs["b"])
             v.blob_hist.append(obs["blobs"])
-            # ocena co assess_every klatek (każde auto w innej "fazie", żeby
-            # obciążenie rozkładało się równo na klatki)
+
             if (self.frame_idx - v.first_seen) % self.assess_every:
                 continue
+
             p, v.lamps, v.blink_cells = self.an.assess(
                 v.r_hist.window(), v.b_hist.window(), v.blob_hist, obs["box"])
             scored.append([v, p])
 
-        # --- B: wymagamy fizycznie wykrytej lampy należącej do auta
+        # --- B: wymagamy fizycznie wykrytej lampy należącej do auta i ciągłości
         for item in scored:
             v, p = item
 
-            # Same migające komórki nie wystarczą.
-            # Musi istnieć konkretna wykryta plama światła.
             if not v.lamps:
-                # p == 0.5 = za mało historii, żeby cokolwiek ocenić: to BRAK dowodu,
-                # a nie dowód przeciw (wcześniej każde nowe auto zaczynało od minusa)
                 if p != 0.5:
                     item[1] = 0.47
                 v.blink_cells = []
+                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 2)
                 continue
 
             keep = [
@@ -186,24 +183,35 @@ class EmergencyPipeline:
             if not keep:
                 item[1] = 0.47
                 v.blink_cells = []
+                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 2)
+            else:
+                if p >= 0.70:
+                    v.consecutive_valid_frames += 1
+                else:
+                    v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
 
             v.lamps = keep
-        # --- C: dowody + histereza
-        # Każde okno dodaje dokładnie jeden dowód.
+
+        # --- C: dowody, czasowa spójność oraz histereza
         k = self.assess_every
+        min_required_frames = int(self.fps * 0.8)  # Wymóg min. 0.8s ciągłego migania
 
         for v, p in scored:
             v.last_p = p
 
+            effective_p = p
+            if v.consecutive_valid_frames < min_required_frames:
+                effective_p = 0.47
+
             v.evidence = float(np.clip(
-                v.evidence * self.decay ** k + logit(p),
+                v.evidence * self.decay ** k + logit(effective_p),
                 self.l_min,
                 self.l_max
             ))
 
-            if v.state == "UNKNOWN" and v.evidence > self.on_thr:
+            if v.state == "UNKNOWN" and v.evidence > self.on_thr and v.consecutive_valid_frames >= min_required_frames:
                 v.state = "CONFIRMED"
-            elif v.state == "CONFIRMED" and v.evidence < self.off_thr:
+            elif v.state == "CONFIRMED" and (v.evidence < self.off_thr or v.consecutive_valid_frames < min_required_frames / 2):
                 v.state = "UNKNOWN"
 
         # --- D: sprzątanie aut, których dawno nie widać
@@ -215,10 +223,7 @@ class EmergencyPipeline:
         return list(self.vehicles.values())
 
     def hold(self, n):
-        """n klatek pominiętych (program nie nadążył, jak bufor kamery gubiący klatki).
-        Analiza migania zakłada próbki co 1/fps, więc dziury w historii zawyżyłyby
-        liczone Hz. Zamiast dziury powtarzamy ostatni pomiar każdego widocznego auta
-        (próbka-podtrzymanie) - oś czasu historii zostaje prawdziwa."""
+        """Obsługa gubienia klatek (próbka-podtrzymanie)."""
         last = self.frame_idx - 1
         for v in self.vehicles.values():
             if v.last_seen != last or not len(v.r_hist) or not v.blob_hist:
