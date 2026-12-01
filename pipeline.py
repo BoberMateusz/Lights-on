@@ -27,6 +27,7 @@ class Vehicle:
     track_id: int
     box: tuple                       # box z detektora (bez marginesu)
     maxlen: int                      # długość okna historii (klatki)
+    grid: tuple = (4, 4)
     evidence: float = 0.0            # log-odds "uprzywilejowany"
     state: str = "UNKNOWN"           # UNKNOWN / CONFIRMED
     last_p: float = 0.5              # ostatnia ocena okna
@@ -37,14 +38,42 @@ class Vehicle:
     last_seen: int = 0
 
     def __post_init__(self):
-        self.r_hist = deque(maxlen=self.maxlen)
-        self.b_hist = deque(maxlen=self.maxlen)
+        self.r_hist = RingBuffer(self.maxlen, self.grid)
+        self.b_hist = RingBuffer(self.maxlen, self.grid)
         self.blob_hist = deque(maxlen=self.maxlen)
 
     @property
     def probability(self):
         """Dowody z powrotem jako prawdopodobieństwo 0..1."""
         return 1 / (1 + math.exp(-self.evidence))
+
+
+class RingBuffer:
+    """Okno ostatnich N tablic (wiersze, kolumny) bez alokacji przy każdej klatce.
+
+    Trik z podwójną długością: każdy element zapisujemy w dwóch miejscach
+    (pos i pos + N). Wtedy N ostatnich elementów w kolejności od najstarszego
+    to zawsze ciągły wycinek buf[pos : pos + N] - widok bez kopiowania."""
+
+    def __init__(self, n, shape):
+        self.n = n
+        self.buf = np.zeros((2 * n, *shape), dtype=np.float32)
+        self.pos = 0
+        self.count = 0
+
+    def append(self, x):
+        self.buf[self.pos] = x
+        self.buf[self.pos + self.n] = x
+        self.pos = (self.pos + 1) % self.n
+        self.count = min(self.count + 1, self.n)
+
+    def window(self):
+        if self.count < self.n:                 # bufor jeszcze się nie zapełnił
+            return self.buf[:self.count]
+        return self.buf[self.pos:self.pos + self.n]
+
+    def __len__(self):
+        return self.count
 
 
 def _center(b):
@@ -57,18 +86,21 @@ def _inside(pt, b):
 
 class EmergencyPipeline:
     def __init__(self, analyzer, fps=30.0, decay=0.99, l_min=-3.0, l_max=6.0,
-                 on_thr=3.0, off_thr=1.0, max_missing_s=1.0):
+                 on_thr=3.0, off_thr=1.0, max_missing_s=1.0, assess_every=3):
         """
         decay    - ile dowodu zostaje po każdej klatce (0.99 -> wygasa w ~1-2 s)
         l_min/max - granice dowodów; l_min nie pozwala zakopać się zbyt głęboko w minusie
         on_thr   - próg wejścia w CONFIRMED (log-odds 3 ~ p 0.95)
         off_thr  - próg wyjścia z CONFIRMED (log-odds 1 ~ p 0.73)
         max_missing_s - po ilu sekundach niewidzenia usuwamy auto
+        assess_every - ocena okna co N klatek (obserwacja i tak w każdej klatce).
+                       Wzór migania nie zmienia się w 33 ms, a ocena to połowa kosztu.
         """
         self.an = analyzer
         self.decay, self.l_min, self.l_max = decay, l_min, l_max
         self.on_thr, self.off_thr = on_thr, off_thr
         self.max_missing = int(fps * max_missing_s)
+        self.assess_every = assess_every
         self.vehicles = {}           # track_id -> Vehicle
         self.frame_idx = 0
 
@@ -85,6 +117,7 @@ class EmergencyPipeline:
             v = self.vehicles.get(tid)
             if v is None:
                 v = self.vehicles[tid] = Vehicle(tid, box, self.an.buffer_size,
+                                                 grid=self.an.grid,
                                                  first_seen=self.frame_idx)
             v.box, v.last_seen = box, self.frame_idx
             obs = self.an.observe(frame, box)
@@ -94,8 +127,12 @@ class EmergencyPipeline:
             v.r_hist.append(obs["r"])
             v.b_hist.append(obs["b"])
             v.blob_hist.append(obs["blobs"])
+            # ocena co assess_every klatek (każde auto w innej "fazie", żeby
+            # obciążenie rozkładało się równo na klatki)
+            if (self.frame_idx - v.first_seen) % self.assess_every:
+                continue
             p, v.lamps, v.blink_cells = self.an.assess(
-                v.r_hist, v.b_hist, v.blob_hist, obs["box"])
+                v.r_hist.window(), v.b_hist.window(), v.blob_hist, obs["box"])
             scored.append([v, p])
 
         # --- B: powiększony box jednego auta może zahaczyć o lampy sąsiada.
@@ -114,9 +151,12 @@ class EmergencyPipeline:
             v.lamps = keep
 
         # --- C: dowody + histereza
+        # Ocena co k klatek liczy się jak k ocen co klatkę: wygaszanie decay^k,
+        # dowód k * logit(p) - dzięki temu dynamika (czasy wejścia/wyjścia) się nie zmienia.
+        k = self.assess_every
         for v, p in scored:
             v.last_p = p
-            v.evidence = float(np.clip(v.evidence * self.decay + logit(p),
+            v.evidence = float(np.clip(v.evidence * self.decay ** k + k * logit(p),
                                        self.l_min, self.l_max))
             if v.state == "UNKNOWN" and v.evidence > self.on_thr:
                 v.state = "CONFIRMED"

@@ -7,12 +7,17 @@ Uruchomienie:
     python light_detector.py video/clip-01.mp4 --yolo yolo26n_openvino_model   # auta z YOLO
     python light_detector.py video/clip-01.mp4 --full     # cała klatka, gęstsza siatka
     dodatkowo: --save wynik.mp4  (zapis podglądu do pliku)
+               --team              (detektor zespołu na GPU + tracker IoU - najszybciej)
+               --device intel:gpu  (YOLO na zintegrowanej grafice)
+               --realtime          (odtwarzanie w tempie nagrania)
+               --yolo-every 2      (YOLO co 2. klatkę - prawie 2x szybciej)
 Klawisze: q - wyjście, spacja - pauza, m - maski kolorów, g - siatka komórek,
           n - kolejna klatka w pauzie,
           r - zaznacz auto ponownie (np. gdy tracker je zgubi)
 Najlepszy tracker (CSRT) wymaga: pip install opencv-contrib-python
 """
 import argparse
+import time
 
 import cv2
 import numpy as np
@@ -25,9 +30,15 @@ class LightBlinkDetector:
                  v_min=190, s_min=100,
                  min_lit=0.02, min_amp=0.03, min_hz=1.0, max_hz=8.0,
                  min_blob_area=6, min_depth=0.5,
-                 min_history_s=0.8, top_margin=0.15, blue_h=(85, 135), min_cycles=2):
+                 min_history_s=0.8, min_box_w=40, p_red_only=0.5, top_margin=0.15, blue_h=(85, 135), min_cycles=2):
         """
         min_history_s - po ilu sekundach historii zaczynamy decydować (wcześniej 1.5 s)
+        p_red_only    - ocena, gdy miga TYLKO czerwony. Domyślnie 0.5 = brak dowodu,
+                        bo w Europie sygnały uprzywilejowane są niebieskie, a migający
+                        czerwono-pomarańczowy to zwykle kierunkowskaz albo awaryjne
+                        (pomarańcz w nocy przepala się do czerwonego). Dla USA podnieś.
+        min_box_w     - minimalna szerokość boxa (px); mniejsze auta są za małe,
+                        żeby wiarygodnie ocenić światła - nie liczymy ich wcale
         min_cycles    - ile co najmniej zapaleń musi być w oknie, żeby uznać miganie
         top_margin    - o jaką część wysokości boxa rozszerzyć go w górę
                         (detektor aut często ucina belkę na dachu)
@@ -50,6 +61,8 @@ class LightBlinkDetector:
         self.min_depth = min_depth
         self.min_history = max(4, int(fps * min_history_s))
         self.top_margin = top_margin
+        self.min_box_w = min_box_w
+        self.p_red_only = p_red_only
         self.blue_h = blue_h
         self.min_cycles = min_cycles
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -125,6 +138,8 @@ class LightBlinkDetector:
           r, b   - ułamek świecących pikseli w komórkach siatki (wiersze, kolumny)
           blobs  - plamy światła [(x1, y1, x2, y2, 'r'/'b')] znormalizowane 0..1 do boxa
           box    - analizowany box (z marginesem w górę, przycięty do klatki)"""
+        if box is not None and box[2] - box[0] < self.min_box_w:
+            return None
         if box is not None and self.top_margin:
             x1, y1, x2, y2 = box
             box = (x1, y1 - self.top_margin * (y2 - y1), x2, y2)
@@ -136,6 +151,7 @@ class LightBlinkDetector:
         red, blue = self.masks(crop)
         blobs = [(x1 / bw, y1 / bh, x2 / bw, y2 / bh, key)
                  for key, mask in (("r", red), ("b", blue))
+                 if cv2.countNonZero(mask)           # pusta maska -> nie szukamy plam
                  for x1, y1, x2, y2 in self._blobs(mask)]
         return {"r": self._cells(red), "b": self._cells(blue), "blobs": blobs, "box": box}
 
@@ -143,14 +159,16 @@ class LightBlinkDetector:
         """Ocena okna czasowego. Historia przychodzi z zewnątrz (z obiektu auta).
         box - analizowany box z ostatniej obserwacji (obs["box"]).
         Zwraca (p, lamps, blink_cells):
-          p           - 0.5 za mało historii / 0.47 nie miga / 0.75 miga /
-                        0.9 miga + czerwony i niebieski w przeciwfazie
+          p           - 0.5 za mało historii / 0.47 nie miga / 0.75 miga niebieski /
+                        0.9 czerwony i niebieski w przeciwfazie / p_red_only miga tylko czerwony
           lamps       - boxy migających lamp [(x1, y1, x2, y2, 'r'/'b', Hz)]
           blink_cells - migające komórki [(wiersz, kol, 'r'/'b', Hz)]"""
         if len(r_hist) < self.min_history:
             return 0.5, [], []
         rows, cols = self.grid
-        R, B = np.stack(r_hist), np.stack(b_hist)          # (czas, wiersze, kolumny)
+        # (czas, wiersze, kolumny); z bufora pierścieniowego przychodzi gotowa tablica
+        R = r_hist if isinstance(r_hist, np.ndarray) else np.stack(r_hist)
+        B = b_hist if isinstance(b_hist, np.ndarray) else np.stack(b_hist)
         blink_cells, best = [], {"r": None, "b": None}
         for key, S in (("r", R), ("b", B)):
             N = self._neighborhood(S)
@@ -171,7 +189,12 @@ class LightBlinkDetector:
         sr, sb = best["r"], best["b"]
         if sr is not None and sb is not None and np.std(sr) > 0 and np.std(sb) > 0:
             corr = float(np.corrcoef(sr, sb)[0, 1])
-        p = 0.9 if corr < -0.3 else 0.75
+        if corr < -0.3:
+            p = 0.9                                        # czerwony i niebieski naprzemiennie
+        elif any(k == "b" for _, _, k, _ in blink_cells):
+            p = 0.75                                       # miga niebieski
+        else:
+            p = self.p_red_only                            # miga tylko czerwony
 
         # stabilne boxy lamp: plamy z całego okna, które leżały w migających komórkach
         x1, y1, x2, y2 = box
@@ -219,6 +242,55 @@ def draw_vehicle(frame, v, grid=None):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
 
 
+class IouTracker:
+    """Prosty tracker: łączy boxy z kolejnych klatek po największym IoU.
+    Wystarcza, bo auta przesuwają się między klatkami o kilka pikseli."""
+
+    def __init__(self, iou_min=0.3, max_missing=10, smooth=0.5):
+        """smooth - wygładzanie boxa (0 = bez, 0.5 = pół nowego, pół starego).
+        Detektor bez wygładzania "drga" o kilka pikseli, a drgający box zmienia ilość
+        kolorowych pikseli w komórkach - to wyglądało jak miganie."""
+        self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
+        self.tracks = {}          # id -> [box, ile klatek niewidziany]
+        self.next_id = 1
+
+    @staticmethod
+    def iou(a, b):
+        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+        return inter / union if union > 0 else 0.0
+
+    def update(self, boxes):
+        """boxes: [(x1, y1, x2, y2)] -> {id: box}"""
+        pairs = sorted(((self.iou(t[0], b), tid, bi)
+                        for tid, t in self.tracks.items() for bi, b in enumerate(boxes)),
+                       reverse=True)
+        used_t, used_b, out = set(), set(), {}
+        for score, tid, bi in pairs:                  # zachłannie: najlepsze dopasowania
+            if score < self.iou_min:
+                break
+            if tid in used_t or bi in used_b:
+                continue
+            used_t.add(tid); used_b.add(bi)
+            old, new, a = self.tracks[tid][0], boxes[bi], self.smooth
+            box = tuple(a * o + (1 - a) * n for o, n in zip(old, new))
+            self.tracks[tid] = [box, 0]
+            out[tid] = box
+        for bi, b in enumerate(boxes):                # nowe auta
+            if bi not in used_b:
+                self.tracks[self.next_id] = [b, 0]
+                out[self.next_id] = b
+                self.next_id += 1
+        for tid in list(self.tracks):                 # starzenie niedopasowanych
+            if tid not in out:
+                self.tracks[tid][1] += 1
+                if self.tracks[tid][1] > self.max_missing:
+                    del self.tracks[tid]
+        return out
+
+
 def create_tracker():
     """CSRT jest najdokładniejszy, ale wymaga opencv-contrib-python.
     MIL jest w zwykłym opencv-python - słabszy, ale zawsze dostępny."""
@@ -246,6 +318,16 @@ def main():
     ap.add_argument("--full", action="store_true", help="cała klatka zamiast zaznaczenia")
     ap.add_argument("--yolo", metavar="MODEL", help="auta z YOLO + tracking, np. yolo26n_openvino_model")
     ap.add_argument("--grid", type=int, nargs=2, default=None, metavar=("WIERSZE", "KOLUMNY"))
+    ap.add_argument("--team", action="store_true",
+                    help="auta z detektora zespołu (detect_video.VehicleDetector, OpenVINO na GPU)"
+                         " + prosty tracker IoU - najszybsza opcja")
+    ap.add_argument("--device", default=None,
+                    help="--team: GPU / CPU / NPU (domyślnie GPU);"
+                         " --yolo: intel:gpu / intel:npu / intel:cpu")
+    ap.add_argument("--realtime", action="store_true",
+                    help="odtwarzaj w tempie nagrania (domyślnie: tak szybko, jak się da)")
+    ap.add_argument("--yolo-every", type=int, default=1, metavar="N",
+                    help="YOLO co N-tą klatkę (światła i tak analizowane w każdej)")
     ap.add_argument("--save", metavar="PLIK.mp4", help="zapisz podgląd do pliku")
     ap.add_argument("--no-window", action="store_true", help="bez okna (np. tylko --save)")
     a = ap.parse_args()
@@ -256,9 +338,15 @@ def main():
     if not ok:
         raise SystemExit("Nie da się odczytać wideo")
 
-    tracker, track_id, model = None, 0, None
+    tracker, track_id, model, team = None, 0, None, None
     if a.full:
         grid = tuple(a.grid) if a.grid else (8, 8)
+    elif a.team:
+        from detect_video import VehicleDetector, ensure_openvino_model
+        team = VehicleDetector(ensure_openvino_model(), device=a.device or "GPU",
+                               conf_threshold=0.35)
+        iou_tracker = IouTracker(max_missing=int(fps / 3))
+        grid = tuple(a.grid) if a.grid else (4, 4)
     elif a.yolo:
         from ultralytics import YOLO
         model = YOLO(a.yolo, task="detect")
@@ -275,17 +363,35 @@ def main():
     det = LightBlinkDetector(fps=fps, grid=grid)
     pipeline = EmergencyPipeline(det, fps=fps)
     paused, show_m, show_grid = False, False, False
+    frame_no, yolo_boxes = 0, {}
+    t_yolo = t_light = fps_view = 0.0
+    t_prev = time.perf_counter()
     while ok:
+        t_start = time.perf_counter()
         vis = frame.copy()
 
         # ---- skąd biorą się boxy aut: {track_id: box}
         boxes, lost = {}, False
-        if model is not None:
-            r = model.track(frame, persist=True, classes=[2, 3, 5, 7],   # car, moto, bus, truck
-                            conf=0.25, verbose=False)[0]
-            if r.boxes.id is not None:
-                for b, tid in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.id.int().tolist()):
-                    boxes[tid] = tuple(b)
+        if team is not None:
+            if frame_no % a.yolo_every == 0:
+                t0 = time.perf_counter()
+                # kopia: detektor zespołu rysuje swoje ramki na klatce, którą dostaje,
+                # a te kolorowe ramki zepsułyby analizę kolorów świateł
+                _, dets = team.process_frame(frame.copy())
+                yolo_boxes = iou_tracker.update([d["bbox"] for d in dets])
+                t_yolo = 0.9 * t_yolo + 0.1 * (time.perf_counter() - t0)
+            boxes = dict(yolo_boxes)
+        elif model is not None:
+            if frame_no % a.yolo_every == 0:       # w pozostałych klatkach: ostatnie boxy
+                t0 = time.perf_counter()
+                r = model.track(frame, persist=True, classes=[2, 3, 5, 7],  # car, moto, bus, truck
+                                conf=0.25, verbose=False, device=a.device)[0]
+                yolo_boxes = {}
+                if r.boxes.id is not None:
+                    for b, tid in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.id.int().tolist()):
+                        yolo_boxes[tid] = tuple(b)
+                t_yolo = 0.9 * t_yolo + 0.1 * (time.perf_counter() - t0)
+            boxes = dict(yolo_boxes)
         elif tracker is not None:
             found, (x, y, w, h) = tracker.update(frame)
             if found:
@@ -296,9 +402,17 @@ def main():
             boxes[0] = None
 
         # ---- analiza świateł + decyzja dla każdego auta
-        for v in pipeline.process(frame, list(boxes.items())):
+        t0 = time.perf_counter()
+        vehicles = pipeline.process(frame, list(boxes.items()))
+        t_light = 0.9 * t_light + 0.1 * (time.perf_counter() - t0)
+        for v in vehicles:
             if v.last_seen == pipeline.frame_idx - 1:      # rysuj tylko auta z tej klatki
                 draw_vehicle(vis, v, grid if show_grid else None)
+        now = time.perf_counter()
+        fps_view = 0.9 * fps_view + 0.1 / max(1e-6, now - t_prev) if fps_view else 1 / max(1e-6, now - t_prev)
+        t_prev = now
+        cv2.putText(vis, f"FPS {fps_view:.0f} | detektor {1000 * t_yolo:.0f} ms | swiatla {1000 * t_light:.1f} ms",
+                    (10, vis.shape[0] - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
         if lost:
             cv2.putText(vis, "Auto zgubione - wcisnij r, zeby zaznaczyc ponownie",
@@ -314,7 +428,11 @@ def main():
                 m = np.zeros_like(frame)
                 m[red > 0], m[blue > 0] = (0, 0, 255), (255, 0, 0)
                 cv2.imshow("maski", m)
-            key = cv2.waitKey(0 if paused else max(1, int(1000 / fps))) & 0xFF
+            # czekamy tylko tyle, ile zostało do czasu następnej klatki - przetwarzanie
+            # też zajmuje czas, więc stałe 1000/fps ms spowalniało odtwarzanie
+            elapsed_ms = 1000 * (time.perf_counter() - t_start)
+            wait = max(1, int(1000 / fps - elapsed_ms)) if a.realtime else 1
+            key = cv2.waitKey(0 if paused else wait) & 0xFF
         if key == ord("q"):
             break
         elif key == ord(" "):
@@ -330,6 +448,7 @@ def main():
             track_id += 1           # nowe auto = nowy obiekt Vehicle, czysta historia
         if not paused or key == ord("n"):
             ok, frame = cap.read()
+            frame_no += 1
 
     cap.release()
     if writer is not None:
