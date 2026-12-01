@@ -29,12 +29,15 @@ from pipeline import EmergencyPipeline
 
 
 class LightBlinkDetector:
-    def __init__(self, fps=30.0, window_seconds=1.5, grid=(4, 4),
+    def __init__(self, fps=30.0, window_seconds=1.5, grid=(6, 6),
                  v_min=190, s_min=100,
                  min_lit=0.02, min_amp=0.03, min_hz=1.0, max_hz=8.0,
-                 min_blob_area=6, min_depth=0.5,
-                 min_history_s=0.8, min_box_w=40, p_red_only=0.5, p_single=0.6, top_margin=0.15, blue_h=(80, 150), min_cycles=2,
-                 s_min_blue=80, v_min_blue=200, p_blue_multi=0.8, tophat=20, tophat_k=0.3):
+                 min_blob_area=4, min_depth=0.5,
+                 min_history_s=0.5, min_box_w=32,
+                 p_red_only=0.47, p_single=0.60,
+                 top_margin=0.25, blue_h=(80, 150), min_cycles=2,
+                 s_min_blue=80, v_min_blue=200,
+                 p_blue_multi=0.80, tophat=20, tophat_k=0.3):
         """
         min_history_s - po ilu sekundach historii zaczynamy decydować (wcześniej 1.5 s)
         p_red_only    - ocena, gdy miga TYLKO czerwony. Domyślnie 0.5 = brak dowodu,
@@ -95,21 +98,37 @@ class LightBlinkDetector:
     # ---------------------------------------------------------------- 1 klatka
     def masks(self, bgr):
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-        lo_s, lo_v = self.s_min, self.v_min
-        red = (cv2.inRange(hsv, (0, lo_s, lo_v), (10, 255, 255)) |
-               cv2.inRange(hsv, (170, lo_s, lo_v), (180, 255, 255)))
-        # niebieski ma szerszy zakres odcienia i łagodniejsze progi S/V (patrz __init__)
-        blue = cv2.inRange(hsv, (self.blue_h[0], self.s_min_blue, self.v_min_blue),
-                           (self.blue_h[1], 255, 255))
+
+        # Czerwony - szerszy zakres odcienia, niższe progi S i V.
+        # Uwaga: może wykrywać więcej zwykłych czerwonych świateł.
+        red = (
+                cv2.inRange(hsv, (0, 70, 150), (14, 255, 255)) |
+                cv2.inRange(hsv, (166, 70, 150), (180, 255, 255))
+        )
+
+        # Niebieski - dotychczasowe ustawienia
+        blue = cv2.inRange(
+            hsv,
+            (self.blue_h[0], self.s_min_blue, self.v_min_blue),
+            (self.blue_h[1], 255, 255)
+        )
+
+        # Filtr lokalnego maksimum jasności dla niebieskich lamp
         if self.tophat and cv2.countNonZero(blue):
-            # lampa to LOKALNE maksimum jasności: jaśniejsza od otoczenia o >= tophat.
-            # Niebo/lakier są równomiernie jasne, więc top-hat je wycina.
-            k = max(5, int(self.tophat_k * bgr.shape[1]) | 1)   # okno skaluje się z autem
-            # prostokątne okno: OpenCV liczy je rozdzielnie (wiersze, potem kolumny),
-            # ok. 5x szybciej niż elipsa przy podobnym wyniku
-            ker = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
-            th = cv2.morphologyEx(hsv[:, :, 2], cv2.MORPH_TOPHAT, ker)
+            k = max(5, int(self.tophat_k * bgr.shape[1]) | 1)
+
+            ker = cv2.getStructuringElement(
+                cv2.MORPH_RECT, (k, k)
+            )
+
+            th = cv2.morphologyEx(
+                hsv[:, :, 2],
+                cv2.MORPH_TOPHAT,
+                ker
+            )
+
             blue &= (th >= self.tophat).astype(np.uint8) * 255
+
         return red, blue
 
     def _cells(self, mask):
@@ -438,13 +457,13 @@ def main():
         team = VehicleDetector(ensure_openvino_model(), device=a.device or "GPU")
         # wygładzanie słabsze, bo detektor zespołu już wygładza boxy
         iou_tracker = IouTracker(max_missing=int(fps / 3), smooth=0.3)
-        grid = tuple(a.grid) if a.grid else (4, 4)
+        grid = tuple(a.grid) if a.grid else (6, 6)
     elif a.yolo:
         from ultralytics import YOLO
         model = YOLO(a.yolo, task="detect")
-        grid = tuple(a.grid) if a.grid else (4, 4)
+        grid = tuple(a.grid) if a.grid else (6, 6)
     else:
-        grid = tuple(a.grid) if a.grid else (4, 4)
+        grid = tuple(a.grid) if a.grid else (6, 6)
         tracker = select_and_track(frame)
 
     writer = None
