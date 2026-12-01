@@ -1,3 +1,9 @@
+"""
+main.py - jeden punkt wejścia do całego projektu detekcji pojazdów uprzywilejowanych.
+
+    YOLO26 (OpenVINO) co 2 klatki + IoU Tracker  ->  analiza świateł (czerwone/niebieskie/białe, Hz + FFT)
+    -> EmergencyPipeline (dowody log-odds + histereza) -> HUD + JSON
+"""
 import argparse
 import json
 import sys
@@ -99,7 +105,7 @@ def run(args) -> None:
     detector = build_detector(args)
     analyzer = build_analyzer(fps, grid)
     pipeline = build_pipeline(analyzer, fps)
-    iou_tracker = IouTracker(max_missing=max(3, int(fps / 3)), smooth=0.3)
+    iou_tracker = IouTracker(max_missing=int(fps / 4), smooth=0.3)
 
     writer = None
     if args.output:
@@ -117,6 +123,7 @@ def run(args) -> None:
     frame_no, prev_confirmed = 0, set()
     confirmed_log = {}
     t_start, t_prev, smooth_fps = None, None, 0.0
+    last_stats = {"active_count": 0, "unique_seen": 0, "by_class": {}, "vehicles": []}
 
     print(f"Źródło: {args.source} ({fps:.1f} FPS, {'kamera' if live else 'plik'}) | "
           f"urządzenie: {detector.device} | siatka: {grid}")
@@ -139,26 +146,14 @@ def run(args) -> None:
                 night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
+            # Optymalizacja FPS: pełna inferencja YOLO co 2 klatki, w międzyczasie tracker IoU
             run_yolo = (frame_no % 2 == 0)
-
             if run_yolo:
                 _, stats, _ = detector.process_frame(frame)
+                last_stats = stats
             else:
-                # Na przemian omijamy sieć neuronową OpenVINO – tracker IoU utrzymuje ciągłość
-                tracked_dets = []
-                for tid, (box, missed) in list(iou_tracker.tracks.items()):
-                    # Pobieramy ostatnią znaną klasę z trackera lub domyślnie samochód (2)
-                    tracked_dets.append({
-                        "class_id": 2,
-                        "class_name": "Samochód (car)",
-                        "bbox": box,
-                        "confidence": 0.50,
-                        "track_id": tid
-                    })
-                stats = detector.analytics.update(tracked_dets)
+                stats = last_stats
 
-            boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
-            vehicles = pipeline.process(frame, list(boxes.items()))
             boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
             vehicles = pipeline.process(frame, list(boxes.items()))
             visible = [v for v in vehicles if v.last_seen == pipeline.frame_idx - 1]

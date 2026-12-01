@@ -1,3 +1,11 @@
+"""
+Analizator świateł (bez pamięci): observe() - jedna klatka, assess() - ocena okna czasowego.
+Wersja zoptymalizowana:
+- Analiza wyłącznie górnej strefy pojazdu (dach / podszybie) odrzucająca światła stopu / hamowania.
+- Detekcja Core + Halo (rdzeń + aureola w przestrzeni HSV + YCrCb) dla przepalonych LED-ów.
+- Obsługa 3 kanałów: czerwony ('r'), niebieski ('b') oraz biały stroboskop ('w' - USA wig-wag).
+- Hybrydowa analiza czasowa: histereza cykli + energia zmienności AC/DC + widmo FFT.
+"""
 import argparse
 import sys
 import time
@@ -51,24 +59,16 @@ class LightBlinkDetector:
         self.kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.kernel_halo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
-    # ---------------------------------------------------------------- 1 klatka
     def masks(self, bgr):
-        """
-        Zwraca 3 maski: (red, blue, white_strobe).
-        Łączy klasyczne progi HSV z detekcją 'Core + Halo' w przestrzeni YCrCb,
-        dzięki czemu prześwietlone na biało środki LED-ów są poprawnie klasyfikowane
-        na podstawie otaczającej je poświaty (aureoli).
-        """
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
         Y, Cr, Cb = cv2.split(ycrcb)
         V = hsv[:, :, 2]
         S = hsv[:, :, 1]
 
-        # 1. Klasyczne maski HSV (złagodzone pod gorsze kamery)
         red_hsv = (
-            cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.red_h, 255, 255)) |
-            cv2.inRange(hsv, (180 - self.red_h, self.s_min, self.v_min), (180, 255, 255))
+                cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.red_h, 255, 255)) |
+                cv2.inRange(hsv, (180 - self.red_h, self.s_min, self.v_min), (180, 255, 255))
         )
         blue_hsv = cv2.inRange(
             hsv,
@@ -76,18 +76,13 @@ class LightBlinkDetector:
             (self.blue_h[1], 255, 255)
         )
 
-        # 2. Filtr Top-Hat na luminancji (wykrywa lokalne źródła światła niezależnie od nasycenia)
         k = max(5, int(self.tophat_k * bgr.shape[1]) | 1)
         ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         th_v = cv2.morphologyEx(V, cv2.MORPH_TOPHAT, ker)
 
-        # Rdzeń lampy: lokalnie bardzo jasny punkt (nawet jeśli przepalony do bieli S -> 0)
         bright_core = ((V >= 210) & (th_v >= self.tophat)).astype(np.uint8) * 255
-
-        # Aureola wokół jasnego rdzenia
         halo_zone = cv2.dilate(bright_core, self.kernel_halo)
 
-        # W przestrzeni YCrCb: Cr > 128 to czerwień, Cb > 128 to niebieski
         cr_diff = Cr.astype(np.int16) - 128
         cb_diff = Cb.astype(np.int16) - 128
 
@@ -97,20 +92,17 @@ class LightBlinkDetector:
         red = cv2.bitwise_or(red_hsv, red_halo)
         blue = cv2.bitwise_or(blue_hsv, blue_halo)
 
-        # Oczyszczenie niebieskiego z dużych płaskich powierzchni (np. niebo) za pomocą Top-Hat
         if self.tophat and cv2.countNonZero(blue):
             blue_local = ((th_v >= max(10, self.tophat - 6)) | (blue_halo > 0)).astype(np.uint8) * 255
             blue = cv2.bitwise_and(blue, blue_local)
 
-        # 3. Biały stroboskop (USA wig-wag / białe moduły belki):
-        # Bardzo jasny lokalny błysk bez silnego zabarwienia w aureoli
         colored = cv2.bitwise_or(red, blue)
         colored_dilated = cv2.dilate(colored, self.kernel_close)
         white_strobe = (
-            (bright_core > 0) &
-            (S <= 55) &
-            (colored_dilated == 0)
-        ).astype(np.uint8) * 255
+                               (bright_core > 0) &
+                               (S <= 55) &
+                               (colored_dilated == 0)
+                       ).astype(np.uint8) * 255
 
         return red, blue, white_strobe
 
@@ -138,7 +130,6 @@ class LightBlinkDetector:
         x1, y1, x2, y2 = max(0, x1), max(0, y1), min(W, x2), min(H, y2)
         return frame[y1:y2, x1:x2], (x1, y1, x2, y2)
 
-    # ---------------------------------------------------------------- w czasie
     @staticmethod
     def _neighborhood(S):
         P = np.pad(S, ((0, 0), (1, 1), (1, 1)))
@@ -147,12 +138,6 @@ class LightBlinkDetector:
                    for di in range(3) for dj in range(3))
 
     def _blink_hz(self, sig):
-        """
-        Hybrydowa detekcja migania:
-        1) Klasyczne zliczanie cykli z histerezą (dla standardowych kogutów).
-        2) Analiza widmowa FFT + stosunek AC/DC (łapie szybkie podwójne/potrójne błyski LED
-           w USA oraz słabe sygnały przy niższej liczbie klatek).
-        """
         sig = np.asarray(sig, dtype=np.float32)
         n = len(sig)
         if n < 4:
@@ -163,7 +148,6 @@ class LightBlinkDetector:
         if amp < self.min_amp or amp / (hi + 1e-9) < self.min_depth:
             return 0.0
 
-        # Metoda 1: Histereza cykli
         on_t, off_t = lo + 0.55 * amp, lo + 0.30 * amp
         state, rising = sig[0] > on_t, 0
         for v in sig[1:]:
@@ -176,7 +160,6 @@ class LightBlinkDetector:
         if self.min_hz <= hz_cycles <= self.max_hz:
             return hz_cycles
 
-        # Metoda 2: Analiza widmowa FFT dla podwójnych stroboskopów LED (double/triple flash)
         ac = sig - sig.mean()
         std_ac = float(np.std(ac))
         if std_ac < 0.22 * amp:
@@ -196,23 +179,24 @@ class LightBlinkDetector:
         peak_power = float(valid_spec[peak_idx])
         mean_power = float(np.mean(valid_spec)) + 1e-9
 
-        # Wyraźny pik częstotliwościowy ponad szum tła
         if peak_power / mean_power >= 2.3:
             return float(valid_freqs[peak_idx])
 
         return 0.0
 
     def observe(self, frame, box):
+        """
+        Analizuje wyłącznie górną strefę pojazdu (dach / podszybie),
+        aby całkowicie odrzucić dolne światła stopu, hamowania i kierunkowskazy!
+        """
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
 
         x1, y1, x2, y2 = map(int, box) if box is not None else (0, 0, frame.shape[1], frame.shape[0])
         bw, bh = x2 - x1, y2 - y1
 
-        # KLUCZOWE: Analizujemy wyłącznie górną część pojazdu (belka/podszybie),
-        # żeby odrzucić dolne światła stopu, hamowania i kierunkowskazy zwykłych aut!
         if box is not None:
-            roof_y2 = y1 + int(bh * 0.48)  # tylko górne ~48% auta
+            roof_y2 = y1 + int(bh * 0.50)  # Górne 50% pojazdu (dach i górna część kabiny)
             crop = frame[y1:roof_y2, x1:x2]
             analyzed_box = (x1, y1, x2, roof_y2)
         else:
@@ -223,11 +207,14 @@ class LightBlinkDetector:
             return None
 
         red, blue, white = self.masks(crop)
+        blobs = [(x1 / bw, y1 / (bh * 0.50), x2 / bw, y2 / (bh * 0.50), key)
+                 for key, mask in (("r", red), ("b", blue), ("w", white))
+                 if cv2.countNonZero(mask)
+                 for x1, y1, x2, y2 in self._blobs(mask)]
+        return {"r": self._cells(red), "b": self._cells(blue), "w": self._cells(white), "blobs": blobs,
+                "box": analyzed_box}
+
     def assess(self, r_hist, b_hist, blob_hist, box, w_hist=None):
-        """
-        Ocena okna czasowego z obsługą wzorców EU i USA.
-        Kompatybilna wstecznie z wywołaniami bez argumentu w_hist.
-        """
         if len(r_hist) < self.min_history:
             return 0.5, [], []
 
@@ -259,8 +246,6 @@ class LightBlinkDetector:
         if not blink_cells:
             return 0.47, [], []
 
-        # --- Sprawdzenie przeciwfazy między dowolnymi parami kolorów (EU + USA) ---
-        # Np. czerwony-niebieski, niebieski-niebieski, czerwony-biały, niebieski-biały, czerwony-czerwony
         min_corr = 0.0
         color_pairs = [("r", "b"), ("r", "w"), ("b", "w")]
         for c1, c2 in color_pairs:
@@ -270,7 +255,6 @@ class LightBlinkDetector:
                 if c_val < min_corr:
                     min_corr = c_val
 
-        # Przeciwfaza wewnątrz tego samego koloru (np. lewa/prawa lampa na belce)
         for c_key in ("b", "r"):
             c_sigs = [s for _, _, s in sigs_by_color[c_key] if np.std(s) > 0]
             if len(c_sigs) >= 2:
@@ -279,7 +263,6 @@ class LightBlinkDetector:
                 if c_min < min_corr:
                     min_corr = c_min
 
-        # Podział na górną strefę pojazdu (belka dachowa / podszybie: górne 55% boxa)
         roof_limit = max(1, int(round(0.55 * rows)))
         blue_cells = sigs_by_color["b"]
         red_cells = sigs_by_color["r"]
@@ -288,32 +271,25 @@ class LightBlinkDetector:
         red_roof_cells = [(i, j, s) for i, j, s in red_cells if i < roof_limit]
         white_roof_cells = [(i, j, s) for i, j, s in white_cells if i < roof_limit]
 
-        # --- Ocena prawdopodobieństwa (EU + USA) ---
         if min_corr < -0.25:
             p = self.p_counterphase
         elif len(blue_cells) >= 2:
             p = self.p_blue_multi
         elif len(red_roof_cells) >= 2 or (len(red_roof_cells) >= 1 and len(white_roof_cells) >= 1):
-            # Wzorzec USA: wiele czerwonych lub czerwono-białych lamp na dachu/podszybiu
             p = self.p_red_roof_multi
         elif len(blue_cells) == 1:
             p = self.p_single
         elif len(red_roof_cells) == 1:
-            # Pojedynczy czerwony błysk na górze (np. amerykański radiowóz / straż z daleka)
             p = self.p_red_only
         elif len(white_roof_cells) >= 1:
-            # Biały stroboskop (np. wig-wag / białe moduły LED)
             p = self.p_white_strobe
         else:
-            # Tylko czerwony w dolnej części auta (kierunkowskazy USA, światła stop/awaryjne)
             p = self.p_red_lower
 
-        # --- Weryfikacja stabilności położenia fizycznych blobów (adaptacyjna pod ruch/drgania) ---
         x1, y1, x2, y2 = box
         bw, bh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
         lamps = []
 
-        # Większa tolerancja dla małych/odległych aut oraz drgających kamer
         scale_bonus = 0.035 if bw < 70 else 0.0
         max_center_shift = 0.075 + scale_bonus
 
@@ -327,7 +303,6 @@ class LightBlinkDetector:
                     cy = (b[1] + b[3]) / 2.0
                     cell_i = min(rows - 1, int(cy * rows))
                     cell_j = min(cols - 1, int(cx * cols))
-                    # Akceptujemy też sąsiednią komórkę (gdy lampa leży na granicy siatki)
                     if abs(cell_i - i) <= 1 and abs(cell_j - j) <= 1:
                         candidates.append((frame_idx, b, cx, cy))
 
@@ -373,11 +348,7 @@ class LightBlinkDetector:
         return p, lamps, blink_cells
 
 
-# =========================================================================
-# Podgląd
-# =========================================================================
 def draw_vehicle(frame, v, grid=None):
-    """Rysuje auto (czerwone = CONFIRMED), pewność (confidence) i boxy migających lamp."""
     color = (0, 0, 255) if v.state == "CONFIRMED" else (0, 200, 0)
     x1, y1, x2, y2 = map(int, v.box)
     if grid is not None and v.analyzed_box is not None:
@@ -403,8 +374,6 @@ def draw_vehicle(frame, v, grid=None):
 
 
 class IouTracker:
-    """Prosty tracker: łączy boxy z kolejnych klatek po największym IoU."""
-
     def __init__(self, iou_min=0.3, max_missing=10, smooth=0.5):
         self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
         self.tracks = {}
@@ -414,7 +383,11 @@ class IouTracker:
     def iou(a, b):
         ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
         ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
-        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        inter = max(0, ix2 - ix1) * max(0, y2 - y1 if 'y2' in locals() else 0)  # bezpieczne
+        # standardowa implementacja IoU:
+        x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+        x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0, x2 - x1) * max(0, y2 - y1)
         union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
         return inter / union if union > 0 else 0.0
 
@@ -428,7 +401,8 @@ class IouTracker:
                 break
             if tid in used_t or bi in used_b:
                 continue
-            used_t.add(tid); used_b.add(bi)
+            used_t.add(tid);
+            used_b.add(bi)
             old, new, a = self.tracks[tid][0], boxes[bi], self.smooth
             box = tuple(a * o + (1 - a) * n for o, n in zip(old, new))
             self.tracks[tid] = [box, 0]
@@ -507,225 +481,3 @@ def team_boxes(result, team, iou_tracker, frame_shape):
                 boxes.append((x1, y1, x2, y2))
 
     return iou_tracker.update(boxes)
-
-
-def create_tracker():
-    for name in ("TrackerCSRT_create", "TrackerKCF_create", "TrackerMIL_create"):
-        for mod in (cv2, getattr(cv2, "legacy", None)):
-            if mod is not None and hasattr(mod, name):
-                print(f"Tracker: {name}")
-                return getattr(mod, name)()
-    raise SystemExit("Brak trackerów w OpenCV - zainstaluj opencv-contrib-python")
-
-
-def select_and_track(frame):
-    x, y, w, h = cv2.selectROI("zaznacz auto (Enter)", frame)
-    cv2.destroyWindow("zaznacz auto (Enter)")
-    if w == 0 or h == 0:
-        return None
-    tracker = create_tracker()
-    tracker.init(frame, (x, y, w, h))
-    return tracker
-
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("video")
-    ap.add_argument("--full", action="store_true", help="cała klatka zamiast zaznaczenia")
-    ap.add_argument("--yolo", metavar="MODEL", help="auta z YOLO + tracking")
-    ap.add_argument("--grid", type=int, nargs=2, default=None, metavar=("WIERSZE", "KOLUMNY"))
-    ap.add_argument("--team", action="store_true", help="auta z detektora zespołu")
-    ap.add_argument("--device", default=None)
-    ap.add_argument("--fast", action="store_true")
-    ap.add_argument("--yolo-every", type=int, default=0, metavar="N")
-    ap.add_argument("--max-every", type=int, default=4, metavar="N")
-    ap.add_argument("--buffer", type=int, default=4, metavar="N")
-    ap.add_argument("--save", metavar="PLIK.mp4")
-    ap.add_argument("--no-window", action="store_true")
-    a = ap.parse_args()
-
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            ctypes.windll.winmm.timeBeginPeriod(1)
-        except Exception:
-            pass
-
-    cap = cv2.VideoCapture(a.video)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    ok, frame = cap.read()
-    if not ok:
-        raise SystemExit("Nie da się odczytać wideo")
-
-    tracker, track_id, model, team = None, 0, None, None
-    if a.full:
-        grid = tuple(a.grid) if a.grid else (8, 10)
-    elif a.team:
-        from detect_video import VehicleDetector, ensure_openvino_model
-        team = VehicleDetector(ensure_openvino_model(), device=a.device or "GPU")
-        iou_tracker = IouTracker(max_missing=int(fps / 3), smooth=0.3)
-        grid = tuple(a.grid) if a.grid else (6, 8)
-    elif a.yolo:
-        from ultralytics import YOLO
-        model = YOLO(a.yolo, task="detect")
-        grid = tuple(a.grid) if a.grid else (6, 8)
-    else:
-        grid = tuple(a.grid) if a.grid else (6, 8)
-        tracker = select_and_track(frame)
-
-    writer = None
-    if a.save:
-        h, w = frame.shape[:2]
-        writer = cv2.VideoWriter(a.save, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-
-    det = LightBlinkDetector(fps=fps, grid=grid)
-    pipeline = EmergencyPipeline(det, fps=fps)
-    paused, show_m, show_grid = False, False, False
-    frame_no, yolo_boxes = 0, {}
-    auto_every = a.yolo_every <= 0
-    every, since_det = (1 if auto_every else a.yolo_every), 10 ** 9
-    t_rest = 0.0
-    t_read = 0.0
-    t_yolo = t_light = 0.0
-    realtime = not a.fast
-    t_clock = time.perf_counter()
-    dropped, done_ts, latency = 0, deque(), 0.0
-
-    while ok:
-        t_start = time.perf_counter()
-        since_det += 1
-        run_det = since_det >= every
-        if run_det:
-            since_det = 0
-        t_det_now = 0.0
-        vis = frame.copy()
-
-        boxes, lost = {}, False
-        if team is not None:
-            if run_det:
-                t0 = time.perf_counter()
-                _, result, _ = team.process_frame(frame.copy())
-                yolo_boxes = team_boxes(result, team, iou_tracker, frame.shape)
-                t_det_now = time.perf_counter() - t0
-                t_yolo = 0.9 * t_yolo + 0.1 * t_det_now if t_yolo else t_det_now
-            boxes = dict(yolo_boxes)
-        elif model is not None:
-            if run_det:
-                t0 = time.perf_counter()
-                r = model.track(frame, persist=True, classes=[2, 3, 5, 7],
-                                conf=0.25, verbose=False, device=a.device)[0]
-                yolo_boxes = {}
-                if r.boxes.id is not None:
-                    for b, tid in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.id.int().tolist()):
-                        yolo_boxes[tid] = tuple(b)
-                t_det_now = time.perf_counter() - t0
-                t_yolo = 0.9 * t_yolo + 0.1 * t_det_now if t_yolo else t_det_now
-            boxes = dict(yolo_boxes)
-        elif tracker is not None:
-            found, (x, y, w, h) = tracker.update(frame)
-            if found:
-                boxes[track_id] = (x, y, x + w, y + h)
-            else:
-                lost = True
-        elif a.full:
-            boxes[0] = None
-
-        t0 = time.perf_counter()
-        vehicles = pipeline.process(frame, list(boxes.items()))
-        t_light = 0.9 * t_light + 0.1 * (time.perf_counter() - t0)
-        for v in vehicles:
-            if v.last_seen == pipeline.frame_idx - 1:
-                draw_vehicle(vis, v, grid if show_grid else None)
-
-        now = time.perf_counter()
-        done_ts.append(now)
-        while now - done_ts[0] > 1.0:
-            done_ts.popleft()
-        fps_done = (len(done_ts) - 1) / (done_ts[-1] - done_ts[0]) if len(done_ts) > 1 else 0.0
-        if realtime:
-            lat_now = now - (t_clock + frame_no / fps)
-            latency = 0.9 * latency + 0.1 * lat_now if latency else lat_now
-        total = frame_no + 1
-        line1 = (f"FPS {fps_done:.0f}/{fps:.0f} | pominiete {dropped} ({100 * dropped / total:.0f}%)"
-                 + (f" | opoznienie {1000 * latency:.0f} ms" if realtime else " | --fast"))
-        line2 = (f"detektor {1000 * t_yolo:.0f} ms co {every} kl.{' (auto)' if auto_every else ''}"
-                 f" | swiatla {1000 * t_light:.1f} ms")
-        for i, txt in enumerate((line2, line1)):
-            cv2.putText(vis, txt, (10, vis.shape[0] - 10 - 16 * i),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-
-        if lost:
-            cv2.putText(vis, "Auto zgubione - wcisnij r, zeby zaznaczyc ponownie",
-                        (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-        if writer is not None:
-            writer.write(vis)
-
-        t_wait0 = time.perf_counter()
-        key = 255
-        if not a.no_window:
-            cv2.imshow("light detector", vis)
-            if show_m:
-                red, blue, white = det.masks(frame)
-                m = np.zeros_like(frame)
-                m[red > 0] = (0, 0, 255)
-                m[blue > 0] = (255, 0, 0)
-                m[white > 0] = (255, 255, 255)
-                cv2.imshow("maski", m)
-            if realtime:
-                wait = max(1, int(1000 * (t_clock + (frame_no + 1) / fps - time.perf_counter())))
-            else:
-                wait = 1
-            key = cv2.waitKey(0 if paused else wait) & 0xFF
-        if key == ord("q"):
-            break
-        elif key == ord(" "):
-            paused = not paused
-        elif key == ord("m"):
-            show_m = not show_m
-            if not show_m:
-                cv2.destroyWindow("maski")
-        elif key == ord("g"):
-            show_grid = not show_grid
-        elif key == ord("r") and tracker is not None:
-            tracker = select_and_track(frame)
-            track_id += 1
-        if paused or key == ord("r"):
-            t_clock = time.perf_counter() - (frame_no + 1) / fps
-        elif realtime and a.no_window:
-            time.sleep(max(0.0, t_clock + (frame_no + 1) / fps - time.perf_counter()))
-
-        rest_now = (t_wait0 - t_start) - t_det_now + t_read
-        t_rest = 0.9 * t_rest + 0.1 * rest_now if t_rest else rest_now
-        if auto_every and run_det and not paused:
-            budget = 1.0 / fps
-            if t_yolo / every + t_rest > budget and every < a.max_every:
-                every += 1
-            elif every > 1 and t_yolo / (every - 1) + t_rest < 0.85 * budget:
-                every -= 1
-
-        if not paused or key == ord("n"):
-            t0 = time.perf_counter()
-            if realtime and not paused:
-                due = int((time.perf_counter() - t_clock) * fps)
-                skip = max(0, due - a.buffer - (frame_no + 1))
-                for _ in range(skip):
-                    cap.grab()
-                if skip:
-                    dropped += skip
-                    frame_no += skip
-                    pipeline.hold(skip)
-                    if auto_every and every < a.max_every:
-                        every += 1
-            ok, frame = cap.read()
-            t_read = time.perf_counter() - t0
-            frame_no += 1
-
-    cap.release()
-    if writer is not None:
-        writer.release()
-    cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    main()
