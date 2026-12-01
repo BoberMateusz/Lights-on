@@ -127,6 +127,8 @@ def run(args) -> None:
 
     print(f"Źródło: {args.source} ({fps:.1f} FPS, {'kamera' if live else 'plik'}) | "
           f"urządzenie: {detector.device} | siatka: {grid}")
+    print(f"Źródło: {args.source} ({fps:.1f} FPS, {'kamera' if live else 'plik'}) | "
+          f"urządzenie: {detector.device} | siatka: {grid}")
     try:
         while True:
             ok, frame = cap.read()
@@ -188,7 +190,6 @@ def run(args) -> None:
                 smooth_fps = inst if not smooth_fps else 0.9 * smooth_fps + 0.1 * inst
                 t_prev = t_now
 
-                # HUD pokazuje liczbę widocznych aut, ale status alarmu zależy od confirmed_visible
                 draw_hud(vis, detector.device, smooth_fps, len(visible), bool(confirmed_visible))
 
                 if writer is not None:
@@ -204,17 +205,35 @@ def run(args) -> None:
                         m[white > 0] = (255, 255, 255)
                         cv2.imshow("maski", m)
 
-                    key = cv2.waitKey(0 if paused else 1) & 0xFF
+                    key = cv2.waitKey(1) & 0xFF
                     if key == ord("q"):
                         break
                     elif key == ord(" "):
                         paused = not paused
+                        while paused:
+                            key_p = cv2.waitKey(50) & 0xFF
+                            if key_p == ord(" "):
+                                paused = not paused
+                            elif key_p == ord("q"):
+                                break
                     elif key == ord("g"):
                         show_grid = not show_grid
                     elif key == ord("m"):
                         show_masks = not show_masks
                         if not show_masks:
                             cv2.destroyWindow("maski")
+
+
+            if not live:
+                target_time = t_start + (frame_no + 1) / fps
+                sleep_duration = target_time - time.perf_counter()
+                if sleep_duration > 0:
+                    time.sleep(sleep_duration)
+            # -------------------------------------------------------------
+
+            frame_no += 1
+            if args.max_frames and frame_no >= args.max_frames:
+                break
     except KeyboardInterrupt:
         pass
     finally:
