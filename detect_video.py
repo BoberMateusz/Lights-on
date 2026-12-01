@@ -1,4 +1,5 @@
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -8,11 +9,11 @@ import cv2
 import numpy as np
 import openvino as ov
 
+import config
 from analytics import TrafficAnalytics
+from pipeline import EmergencyPipeline
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
-MODEL_DIR = Path("yolo26n_openvino_model")
-MODEL_XML = MODEL_DIR / "yolo26n.xml"
 
 
 class ClassStyle(TypedDict):
@@ -30,10 +31,37 @@ TARGET_CLASSES: dict[int, ClassStyle] = {
 }
 
 
+def build_frame_json(frame_id: int, pipeline_vehicles: list) -> str:
+    """
+    Formatuje JSON:
+    - Obiekty lądują w 'vehicles' TYLKO wtedy, gdy są potwierdzonymi pojazdami uprzywilejowanymi.
+    - Gdy emergency_active to False, 'vehicles' zwraca pustą tablicę [].
+    """
+    # Filtrujemy tylko pojazdy w stanie CONFIRMED (naprawdę uprzywilejowane)
+    confirmed_vehicles = [v for v in pipeline_vehicles if v.state == "CONFIRMED"]
+    emergency_active = len(confirmed_vehicles) > 0
+
+    vehicles_output = []
+
+    # Jeśli wykryto pojazd uprzywilejowany, formatujemy wpisy
+    if emergency_active:
+        for v in confirmed_vehicles:
+            vehicles_output.append({
+                "confidence": round(float(v.confidence), 4),
+                "box_2d": [int(x) for x in v.box]  # [x_min, y_min, x_max, y_max]
+            })
+
+    output_data = {
+        "emergency_active": emergency_active,
+        "vehicles": vehicles_output
+    }
+
+    return json.dumps(output_data, indent=2)
+
 class SimpleIoUTracker:
     """Stabilny tracker IoU z pamięcią i wygładzaniem ruchu."""
 
-    def __init__(self, iou_threshold: float = 0.20, max_missed: int = 15, alpha: float = 0.6):
+    def __init__(self, iou_threshold: float = config.TRACKER_IOU_MIN, max_missed: int = config.TRACKER_MAX_MISSED, alpha: float = config.TRACKER_ALPHA):
         self.iou_threshold = iou_threshold
         self.max_missed = max_missed
         self.alpha = alpha
@@ -69,7 +97,6 @@ class SimpleIoUTracker:
             if best_tid is not None:
                 old_box = self.tracks[best_tid]["bbox"]
                 new_box = det["bbox"]
-                # Wygładzenie krawędzi
                 smoothed_box = (
                     int(self.alpha * new_box[0] + (1 - self.alpha) * old_box[0]),
                     int(self.alpha * new_box[1] + (1 - self.alpha) * old_box[1]),
@@ -89,7 +116,6 @@ class SimpleIoUTracker:
                 det["track_id"] = tid
                 updated_detections.append(det)
 
-        # Trzymamy obiekty chwilowo zagubione
         for tid in list(unmatched_tracks):
             self.tracks[tid]["missed"] += 1
             if self.tracks[tid]["missed"] <= self.max_missed:
@@ -98,7 +124,7 @@ class SimpleIoUTracker:
                         "class_id": self.tracks[tid]["class_id"],
                         "class_name": TARGET_CLASSES[self.tracks[tid]["class_id"]]["name"],
                         "bbox": self.tracks[tid]["bbox"],
-                        "confidence": 0.5,
+                        "confidence": config.TRACKER_GHOST_CONFIDENCE,
                         "track_id": tid,
                     }
                 )
@@ -109,25 +135,25 @@ class SimpleIoUTracker:
 
 
 def ensure_openvino_model() -> Path:
-    if MODEL_XML.exists():
-        return MODEL_XML
+    if config.MODEL_XML.exists():
+        return config.MODEL_XML
 
     print("Pierwsze uruchamianie: pobieranie i konwersja modelu do formatu OpenVINO...")
     from ultralytics import YOLO
 
-    model = YOLO("yolo26n.pt")
-    model.export(format="openvino", imgsz=640, half=True)
-    return MODEL_XML
+    model = YOLO(config.MODEL_NAME)
+    model.export(format="openvino", imgsz=config.INPUT_SIZE[0], half=True)
+    return config.MODEL_XML
 
 
 class VehicleDetector:
-    """Kompiluje model OpenVINO raz przy starcie i przetwarza kolejne klatki wideo."""
+    """Kompiluje model OpenVINO i detektuje obiekty na klatce."""
 
-    def __init__(self, model_path: Path, device: str = "GPU", conf_threshold: float = 0.25, iou_threshold: float = 0.45):
+    def __init__(self, model_path: Path, device: str = config.OPENVINO_DEVICE, conf_threshold: float = config.BASE_CONF_THRESHOLD, iou_threshold: float = config.IOU_NMS_THRESHOLD):
         self.device = device
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
-        self.input_size = (640, 640)
+        self.input_size = config.INPUT_SIZE
         self.tracker = SimpleIoUTracker()
         self.analytics = TrafficAnalytics()
 
@@ -137,7 +163,7 @@ class VehicleDetector:
             print("Uwaga: Nie wykryto Intel GPU, przełączam na CPU.")
             self.device = "CPU"
 
-        print(f"Kompilacja modelu YOLO26n na urządzeniu: {self.device}...")
+        print(f"Kompilacja modelu na urządzeniu: {self.device}...")
         model = core.read_model(model=str(model_path))
         self.compiled_model = core.compile_model(model=model, device_name=self.device)
         self.infer_request = self.compiled_model.create_infer_request()
@@ -145,7 +171,7 @@ class VehicleDetector:
 
         self._cached_shape: tuple[int, int] | None = None
         self._scale: float = 1.0
-        self._new_size: tuple[int, int] = (640, 640)
+        self._new_size: tuple[int, int] = config.INPUT_SIZE
         self._pad_offsets: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     def _preprocess(self, frame: np.ndarray) -> np.ndarray:
@@ -172,7 +198,7 @@ class VehicleDetector:
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         return np.expand_dims(rgb.transpose(2, 0, 1), axis=0).astype(np.float32) / 255.0
 
-    def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, dict]:
+    def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, dict, list[tuple[int, tuple[int, int, int, int]]]]:
         orig_h, orig_w = frame.shape[:2]
         input_tensor = self._preprocess(frame)
         top, _, left, _ = self._pad_offsets
@@ -191,7 +217,7 @@ class VehicleDetector:
                 x1_pad, y1_pad, x2_pad, y2_pad, score, cid_float = row[:6]
                 cid = int(round(float(cid_float)))
                 conf = float(score)
-                if cid not in TARGET_CLASSES or conf < self.conf_threshold:
+                if cid not in config.TARGET_CLASSES or conf < self.conf_threshold:
                     continue
 
                 x1 = int(max(0, round((float(x1_pad) - left) / scale)))
@@ -204,7 +230,7 @@ class VehicleDetector:
             if preds.shape[0] < preds.shape[1]:
                 preds = preds.T
 
-            class_ids = list(TARGET_CLASSES.keys())
+            class_ids = list(config.TARGET_CLASSES)
             class_cols = [4 + cid for cid in class_ids]
             target_scores = preds[:, class_cols]
 
@@ -226,7 +252,7 @@ class VehicleDetector:
                 conf = float(score)
 
                 x1 = int(max(0, round((float(cx) - float(bw) / 2.0 - left) / scale)))
-                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
+                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - pad_y) / scale))) if 'pad_y' in locals() else int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
                 x2 = int(min(orig_w, round((float(cx) + float(bw) / 2.0 - left) / scale)))
                 y2 = int(min(orig_h, round((float(cy) + float(bh) / 2.0 - top) / scale)))
 
@@ -256,37 +282,16 @@ class VehicleDetector:
         tracked = self.tracker.update(raw_detections)
         stats = self.analytics.update(tracked)
 
-        for det in stats["vehicles"]:
-            x1, y1, x2, y2 = det["bbox"]
-            cid = det["class_id"]
-            tid = det.get("track_id", 0)
-            style = TARGET_CLASSES[cid]
-            color = style["color"]
-            text_color = style["text_color"]
-            label = f"#{tid} {style['cv_label']}: {det['confidence']:.0%}"
-
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-            cv2.rectangle(frame, (x1, max(0, y1 - th - 6)), (x1 + tw + 6, y1), color, -1)
-            cv2.putText(
-                frame,
-                label,
-                (x1 + 3, max(th + 2, y1 - 3)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                text_color,
-                2,
-            )
-
-        return frame, stats
+        pipeline_detections = [(det["track_id"], det["bbox"]) for det in stats["vehicles"]]
+        return frame, stats, pipeline_detections
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Wykrywanie pojazdów w wideo MP4 (OpenVINO).")
+    parser = argparse.ArgumentParser(description="Wykrywanie pojazdów i sygnałów uprzywilejowanych w wideo.")
     parser.add_argument("source", type=str, help="Ścieżka do pliku .mp4 lub '0' dla kamery")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Opcjonalny zapis wideo .mp4")
-    parser.add_argument("-c", "--conf", type=float, default=0.25, help="Próg pewności (domyślnie: 0.25)")
-    parser.add_argument("-d", "--device", type=str, default="GPU", help="Urządzenie: GPU, CPU, NPU, AUTO")
+    parser.add_argument("-c", "--conf", type=float, default=config.BASE_CONF_THRESHOLD, help="Próg pewności detekcji")
+    parser.add_argument("-d", "--device", type=str, default=config.OPENVINO_DEVICE, help="Urządzenie: GPU, CPU, NPU, AUTO")
     parser.add_argument("--no-show", action="store_true", help="Nie wyświetlaj okna podglądu")
     args = parser.parse_args()
 
@@ -304,19 +309,41 @@ def main():
         print(f"Błąd: Nie udało się otworzyć źródła wideo: {args.source}", file=sys.stderr)
         sys.exit(1)
 
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     model_path = ensure_openvino_model()
     detector = VehicleDetector(model_path=model_path, device=args.device, conf_threshold=args.conf)
 
+    # Inicjalizacja EmergencyPipeline z analizatorem stroboskopu (jeśli jest dostępny)
+    try:
+        from emergency_detector import LightBlinkDetector
+        analyzer = LightBlinkDetector(fps=fps, window_seconds=config.WINDOW_SECONDS, grid=config.GRID_SIZE)
+    except ImportError:
+        analyzer = None
+
+    pipeline = None
+    if analyzer is not None:
+        pipeline = EmergencyPipeline(
+            analyzer=analyzer,
+            fps=fps,
+            decay=config.DECAY_RATE,
+            l_min=config.EVIDENCE_MIN,
+            l_max=config.EVIDENCE_MAX,
+            on_thr=config.CONFIRMED_ON_THRESHOLD,
+            off_thr=config.CONFIRMED_OFF_THRESHOLD,
+            assess_every=config.ASSESS_EVERY_N_FRAMES,
+            prior=config.PRIOR_EMERGENCY_PROB,
+        )
+
     writer: cv2.VideoWriter | None = None
     if args.output:
-        fps_in = cap.get(cv2.CAP_PROP_FPS) or 30.0
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")  # type: ignore[attr-defined]
-        writer = cv2.VideoWriter(str(args.output), fourcc, fps_in, (w, h))
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(str(args.output), fourcc, fps, (w, h))
 
     prev_time = time.perf_counter()
     smooth_fps = 0.0
+    frame_idx = 0
 
     try:
         while cap.isOpened():
@@ -324,19 +351,42 @@ def main():
             if not ret:
                 break
 
-            annotated, stats = detector.process_frame(frame)
+            annotated, stats, pipeline_detections = detector.process_frame(frame)
+
+            processed_vehicles = []
+            if pipeline is not None:
+                processed_vehicles = pipeline.process(frame, pipeline_detections)
+
+            # --- GENEROWANIE JSON ---
+            if config.ENABLE_JSON_OUTPUT:
+                json_str = build_frame_json(frame_idx, processed_vehicles)
+                print(json_str)
+
+                if config.SAVE_JSON_TO_FILE:
+                    mode = "w" if frame_idx == 0 else "a"
+                    with open(config.OUTPUT_JSON_PATH, mode, encoding="utf-8") as f:
+                        f.write(json_str + "\n")
+
+            # --- RYSOWANIE RAMKI ORAZ HUD ---
+            for v in processed_vehicles:
+                x1, y1, x2, y2 = v.box
+                is_emergency = v.state == "CONFIRMED"
+                color = (0, 0, 255) if is_emergency else (0, 220, 0)
+                label = f"#{v.track_id} {'EMERGENCY' if is_emergency else 'Vehicle'}: {v.confidence:.0%}"
+
+                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+                cv2.rectangle(annotated, (x1, max(0, y1 - th - 6)), (x1 + tw + 6, y1), color, -1)
+                cv2.putText(annotated, label, (x1 + 3, max(th + 2, y1 - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
             now = time.perf_counter()
             inst_fps = 1.0 / max(1e-6, now - prev_time)
             smooth_fps = inst_fps if smooth_fps == 0.0 else (0.9 * smooth_fps + 0.1 * inst_fps)
             prev_time = now
 
-            hud = (
-                f"Device: {detector.device} | FPS: {smooth_fps:.1f} | "
-                f"Pojazdy: {stats['active_count']} (Unikalne: {stats['unique_seen']})"
-            )
-            cv2.rectangle(annotated, (10, 10), (740, 44), (20, 20, 20), -1)
-            cv2.putText(annotated, hud, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 180), 2)
+            hud = f"Device: {detector.device} | FPS: {smooth_fps:.1f} | Pojazdy: {stats['active_count']}"
+            cv2.rectangle(annotated, (10, 10), (550, 44), (20, 20, 20), -1)
+            cv2.putText(annotated, hud, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 180), 2)
 
             if writer is not None:
                 writer.write(annotated)
@@ -345,6 +395,8 @@ def main():
                 cv2.imshow("Detekcja pojazdow (OpenVINO)", annotated)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
+
+            frame_idx += 1
     finally:
         cap.release()
         if writer is not None:
