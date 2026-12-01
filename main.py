@@ -86,6 +86,7 @@ def open_source(source: str):
     """Zwraca (cap, is_live). Kamera = same cyfry, inaczej plik wideo."""
     if source.isdigit():
         cap, live = cv2.VideoCapture(int(source)), True
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always fetch the latest camera frame
     else:
         path = Path(source)
         if not path.is_file() or path.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
