@@ -332,23 +332,60 @@ def draw_vehicle(frame, v, grid=None):
 
 
 class IouTracker:
-    def __init__(self, iou_min=0.5, max_missing=0, smooth=0.3):  # Zwiększono iou_min z 0.3 do 0.5
-        self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
+    """
+    Hybrydowy tracker (IoU + Dystans Środków):
+    - Radzi sobie ze zmianą pasa i zakrętami (śledzi na podstawie odległości środka auta).
+    - Zapobiega gubieniu ID, gdy pojazd wykonuje manewr.
+    """
+
+    def __init__(self, iou_min=0.15, max_missing=5, smooth=0.3):
+        self.iou_min = iou_min
+        self.max_missing = max_missing  # 5 klatek pamięci przy zasłonięciu/manewrze
+        self.smooth = smooth
         self.tracks = {}
         self.next_id = 1
 
     @staticmethod
-    def iou(a, b):
+    def distance_score(a, b):
+        """
+        Hybrydowa metryka: jeśli ramki się pokrywają, używamy IoU.
+        Jeśli ramki się nie pokrywają (np. zmiana pasa), sprawdzamy odległość środków (Centroid).
+        """
         x1, y1 = max(a[0], b[0]), max(a[1], b[1])
         x2, y2 = min(a[2], b[2]), min(a[3], b[3])
         inter = max(0, x2 - x1) * max(0, y2 - y1)
-        union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
-        return inter / union if union > 0 else 0.0
+
+        if inter > 0:
+            area_a = (a[2] - a[0]) * (a[3] - a[1])
+            area_b = (b[2] - b[0]) * (b[3] - b[1])
+            union = area_a + area_b - inter
+            iou = inter / union if union > 0 else 0.0
+            if iou > 0.05:
+                return float(iou)
+
+        # Brak nakładania (np. zmiana pasa / zakręt) – liczymy odległość środków
+        ca_x, ca_y = (a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0
+        cb_x, cb_y = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+        dist = ((ca_x - cb_x) ** 2 + (ca_y - cb_y) ** 2) ** 0.5
+
+        # Normalizacja przez średnią wielkość pojazdu
+        diag = (((a[2] - a[0]) ** 2 + (a[3] - a[1]) ** 2) ** 0.5 + (
+                    (b[2] - b[0]) ** 2 + (b[3] - b[1]) ** 2) ** 0.5) / 2.0
+        if diag == 0:
+            return 0.0
+
+        rel_dist = dist / diag
+        # Jeśli środek przemieścił się o rozsądny dystans w jedną klatkę (np. zmiana pasa)
+        if rel_dist < 1.5:
+            return float(0.3 * (1.0 - (rel_dist / 1.5)))
+
+        return 0.0
 
     def update(self, boxes):
-        pairs = sorted(((self.iou(t[0], b), tid, bi)
+        pairs = sorted(((self.distance_score(t[0], b), tid, bi)
                         for tid, t in self.tracks.items() for bi, b in enumerate(boxes)),
                        reverse=True)
+
         used_t, used_b, out = set(), set(), {}
         for score, tid, bi in pairs:
             if score < self.iou_min:
@@ -361,18 +398,19 @@ class IouTracker:
             box = tuple(a * o + (1 - a) * n for o, n in zip(old, new))
             self.tracks[tid] = [box, 0]
             out[tid] = box
+
         for bi, b in enumerate(boxes):
             if bi not in used_b:
                 self.tracks[self.next_id] = [b, 0]
                 out[self.next_id] = b
                 self.next_id += 1
+
         for tid in list(self.tracks):
             if tid not in out:
                 self.tracks[tid][1] += 1
                 if self.tracks[tid][1] > self.max_missing:
                     del self.tracks[tid]
         return out
-
 
 def _own_car(x1, y1, x2, y2, W, H):
     return y1 >= 0.78 * H or (y2 >= 0.93 * H and x2 - x1 >= 0.35 * W)
