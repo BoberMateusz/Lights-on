@@ -8,6 +8,8 @@ import cv2
 import numpy as np
 import openvino as ov
 
+from analytics import TrafficAnalytics
+
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
 MODEL_DIR = Path("yolo26n_openvino_model")
 MODEL_XML = MODEL_DIR / "yolo26n.xml"
@@ -20,7 +22,6 @@ class ClassStyle(TypedDict):
     text_color: tuple[int, int, int]
 
 
-# Wybrane klasy ze zbioru COCO: car (2), motorcycle (3), truck (7)
 TARGET_CLASSES: dict[int, ClassStyle] = {
     2: {"name": "Samochód (car)", "cv_label": "Samochod", "color": (0, 220, 0), "text_color": (0, 0, 0)},
     3: {"name": "Motocykl (motorcycle)", "cv_label": "Motocykl", "color": (255, 130, 0), "text_color": (255, 255, 255)},
@@ -28,8 +29,59 @@ TARGET_CLASSES: dict[int, ClassStyle] = {
 }
 
 
+class SimpleIoUTracker:
+    """Lekki tracker IoU dla lokalnego trybu OpenCV (bez DL Streamer)."""
+
+    def __init__(self, iou_threshold: float = 0.35, max_missed: int = 12):
+        self.iou_threshold = iou_threshold
+        self.max_missed = max_missed
+        self.next_id = 1
+        self.tracks: dict[int, dict] = {}
+
+    @staticmethod
+    def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+        x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+        x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+        inter = max(0, x2 - x1) * max(0, y2 - y1)
+        if inter == 0:
+            return 0.0
+        area_a = (a[2] - a[0]) * (a[3] - a[1])
+        area_b = (b[2] - b[0]) * (b[3] - b[1])
+        return inter / max(1e-6, float(area_a + area_b - inter))
+
+    def update(self, detections: list[dict]) -> list[dict]:
+        unmatched_tracks = set(self.tracks.keys())
+
+        for det in detections:
+            best_tid = None
+            best_score = self.iou_threshold
+            for tid in unmatched_tracks:
+                if self.tracks[tid]["class_id"] != det["class_id"]:
+                    continue
+                score = self._iou(self.tracks[tid]["bbox"], det["bbox"])
+                if score > best_score:
+                    best_score = score
+                    best_tid = tid
+
+            if best_tid is not None:
+                self.tracks[best_tid] = {"bbox": det["bbox"], "class_id": det["class_id"], "missed": 0}
+                det["track_id"] = best_tid
+                unmatched_tracks.remove(best_tid)
+            else:
+                tid = self.next_id
+                self.next_id += 1
+                self.tracks[tid] = {"bbox": det["bbox"], "class_id": det["class_id"], "missed": 0}
+                det["track_id"] = tid
+
+        for tid in list(unmatched_tracks):
+            self.tracks[tid]["missed"] += 1
+            if self.tracks[tid]["missed"] > self.max_missed:
+                del self.tracks[tid]
+
+        return detections
+
+
 def ensure_openvino_model() -> Path:
-    """Zwraca ścieżkę do modelu OpenVINO IR (.xml/.bin); eksportuje go, jeśli nie istnieje."""
     if MODEL_XML.exists():
         return MODEL_XML
 
@@ -44,11 +96,13 @@ def ensure_openvino_model() -> Path:
 class VehicleDetector:
     """Kompiluje model OpenVINO raz przy starcie i przetwarza kolejne klatki wideo."""
 
-    def __init__(self, model_path: Path, device: str = "GPU", conf_threshold: float = 0.40, iou_threshold: float = 0.50):
+    def __init__(self, model_path: Path, device: str = "GPU", conf_threshold: float = 0.45, iou_threshold: float = 0.50):
         self.device = device
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.input_size = (640, 640)
+        self.tracker = SimpleIoUTracker()
+        self.analytics = TrafficAnalytics()
 
         core = ov.Core()
         available = core.available_devices
@@ -62,11 +116,10 @@ class VehicleDetector:
         self.infer_request = self.compiled_model.create_infer_request()
         self.output_layer = self.compiled_model.output(0)
 
-        # Cache parametrów letterbox (stałe dla całego pliku MP4)
         self._cached_shape: tuple[int, int] | None = None
         self._scale: float = 1.0
         self._new_size: tuple[int, int] = (640, 640)
-        self._pad_offsets: tuple[int, int, int, int] = (0, 0, 0, 0)  # top, bottom, left, right
+        self._pad_offsets: tuple[int, int, int, int] = (0, 0, 0, 0)
 
     def _preprocess(self, frame: np.ndarray) -> np.ndarray:
         orig_h, orig_w = frame.shape[:2]
@@ -92,7 +145,7 @@ class VehicleDetector:
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         return np.expand_dims(rgb.transpose(2, 0, 1), axis=0).astype(np.float32) / 255.0
 
-    def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, list[dict]]:
+    def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, dict]:
         orig_h, orig_w = frame.shape[:2]
         input_tensor = self._preprocess(frame)
         top, _, left, _ = self._pad_offsets
@@ -162,21 +215,31 @@ class VehicleDetector:
                 for idx in np.asarray(indices).reshape(-1).tolist():
                     candidates.append(raw_candidates[int(idx)])
 
-        detections: list[dict] = []
+        raw_detections: list[dict] = []
         for x1, y1, x2, y2, conf, cid in candidates:
-            style = TARGET_CLASSES[cid]
-            color = style["color"]
-            text_color = style["text_color"]
-            label = f"{style['cv_label']}: {conf:.0%}"
-
-            detections.append(
+            raw_detections.append(
                 {
                     "class_id": cid,
-                    "class_name": style["name"],
+                    "class_name": TARGET_CLASSES[cid]["name"],
                     "bbox": (x1, y1, x2, y2),
                     "confidence": conf,
                 }
             )
+
+        tracked = self.tracker.update(raw_detections)
+        stats = self.analytics.update(tracked)
+
+        # Rysowanie linii pomiarowej
+
+
+        for det in stats["vehicles"]:
+            x1, y1, x2, y2 = det["bbox"]
+            cid = det["class_id"]
+            tid = det.get("track_id", 0)
+            style = TARGET_CLASSES[cid]
+            color = style["color"]
+            text_color = style["text_color"]
+            label = f"#{tid} {style['cv_label']}: {det['confidence']:.0%}"
 
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
@@ -191,7 +254,7 @@ class VehicleDetector:
                 2,
             )
 
-        return frame, detections
+        return frame, stats
 
 
 def main():
@@ -237,16 +300,19 @@ def main():
             if not ret:
                 break
 
-            annotated, vehicles = detector.process_frame(frame)
+            annotated, stats = detector.process_frame(frame)
 
             now = time.perf_counter()
             inst_fps = 1.0 / max(1e-6, now - prev_time)
             smooth_fps = inst_fps if smooth_fps == 0.0 else (0.9 * smooth_fps + 0.1 * inst_fps)
             prev_time = now
 
-            hud = f"Device: {detector.device} | FPS: {smooth_fps:.1f} | Pojazdy: {len(vehicles)}"
-            cv2.rectangle(annotated, (10, 10), (540, 44), (20, 20, 20), -1)
-            cv2.putText(annotated, hud, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 180), 2)
+            hud = (
+                f"Device: {detector.device} | FPS: {smooth_fps:.1f} | "
+                f"Pojazdy: {stats['active_count']} (Unikalne: {stats['unique_seen']})"
+            )
+            cv2.rectangle(annotated, (10, 10), (740, 44), (20, 20, 20), -1)
+            cv2.putText(annotated, hud, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 180), 2)
 
             if writer is not None:
                 writer.write(annotated)
