@@ -73,11 +73,11 @@ P_NO_BLINK = 0.47                                # Brak rozpoznanego wzorca miga
 # =========================================================================
 # 5. PIPELINE HYSTERESIS & EVIDENCE (EmergencyPipeline)
 # =========================================================================
-DECAY_RATE = 0.95                                # Szybciej gasną dowody, jeśli sygnał zaniknie
+DECAY_RATE = 0.93                                # Szybciej gasną dowody, jeśli sygnał zaniknie
 EVIDENCE_MIN = -3.0                              # Dolny limit skumulowanych dowodów
 EVIDENCE_MAX = 6.0                               # Górny limit skumulowanych dowodów
-CONFIRMED_ON_THRESHOLD = 4.8                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
-CONFIRMED_OFF_THRESHOLD = 2.0                    # Próg wyjścia ze stanu CONFIRMED
+CONFIRMED_ON_THRESHOLD = 5.2                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
+CONFIRMED_OFF_THRESHOLD = 2.2                    # Próg wyjścia ze stanu CONFIRMED
 PRIOR_EMERGENCY_PROB = 0.05                      # Aprioryczne prawdopodobieństwo (5%)
 ASSESS_EVERY_N_FRAMES = 3                        # Ocena wzorca migania co N-tą klatkę
 

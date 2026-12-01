@@ -184,17 +184,19 @@ def run(args) -> None:
                 smooth_fps = inst if not smooth_fps else 0.9 * smooth_fps + 0.1 * inst
                 t_prev = t_now
                 draw_hud(vis, detector.device, smooth_fps, len(visible), bool(confirmed))
-                if writer is not None:
-                    writer.write(vis)
-                if not args.no_show:
-                    cv2.imshow("Emergency vehicle detector", vis)
-                    if show_masks:
-                        red, blue, white = analyzer.masks(frame)
-                        m = np.zeros_like(frame)
-                        m[red > 0] = (0, 0, 255)
-                        m[blue > 0] = (255, 0, 0)
-                        m[white > 0] = (255, 255, 255)
-                        cv2.imshow("maski", m)
+                if writer is not None or not args.no_show:
+                    vis = frame.copy()
+
+                    # RYSUJEMY WYŁĄCZNIE POTWIERDZONE POJAZDY UPRZYWILEJOWANE (żadnych zwykłych aut!)
+                    confirmed_visible = [v for v in visible if v.state == "CONFIRMED"]
+                    for v in confirmed_visible:
+                        draw_vehicle(vis, v, grid if show_grid else None)
+
+                    t_now = time.perf_counter()
+                    inst = 1.0 / max(1e-6, t_now - t_prev)
+                    smooth_fps = inst if not smooth_fps else 0.9 * smooth_fps + 0.1 * inst
+                    t_prev = t_now
+                    draw_hud(vis, detector.device, smooth_fps, len(confirmed_visible), bool(confirmed))
                     key = cv2.waitKey(0 if paused else 1) & 0xFF
                     if key == ord("q"):
                         break
