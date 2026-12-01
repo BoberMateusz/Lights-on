@@ -7,8 +7,8 @@ import numpy as np
 import openvino as ov
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
-MODEL_DIR = Path("yolov8n_openvino_model")
-MODEL_XML = MODEL_DIR / "yolov8n.xml"
+MODEL_DIR = Path("yolo26n_openvino_model")
+MODEL_XML = MODEL_DIR / "yolo26n.xml"
 
 # Wybrane klasy ze zbioru COCO: car (2), motorcycle (3), truck (7)
 # Pole 'cv_label' nie zawiera polskich znaków, ponieważ wbudowane czcionki OpenCV ich nie renderują
@@ -43,14 +43,14 @@ def validate_image_file(image_path: Path) -> None:
 
 
 def ensure_openvino_model() -> Path:
-    """Pobiera i eksportuje model YOLOv8n do OpenVINO IR (.xml/.bin), jeśli jeszcze nie istnieje."""
+    """Pobiera i eksportuje model YOLO26n do OpenVINO IR (.xml/.bin), jeśli jeszcze nie istnieje."""
     if MODEL_XML.exists():
         return MODEL_XML
 
     print("Pierwsze uruchamianie: pobieranie i konwersja modelu do formatu OpenVINO...")
     from ultralytics import YOLO
 
-    model = YOLO("yolov8n.pt")
+    model = YOLO("yolo26n.pt")
     model.export(format="openvino", imgsz=640)
     return MODEL_XML
 
@@ -97,73 +97,107 @@ def detect_vehicles(
 
     padded_img, scale, (pad_x, pad_y) = letterbox(image, (640, 640))
     rgb_img = cv2.cvtColor(padded_img, cv2.COLOR_BGR2RGB)
-    input_tensor = np.expand_dims(rgb_img.transpose(2, 0, 1), axis=0).astype(np.float32) / 255.0
+    input_tensor = (
+        np.expand_dims(rgb_img.transpose(2, 0, 1), axis=0).astype(np.float32) / 255.0
+    )
 
     raw_output = compiled_model([input_tensor])[output_layer]
-    predictions = np.squeeze(raw_output).T  # Kształt: (8400, 84)
+    preds = np.squeeze(raw_output)
+    if preds.ndim == 1:
+        preds = np.expand_dims(preds, axis=0)
 
-    # Wyodrębnienie wyników wyłącznie dla klas: car (2), motorcycle (3), truck (7)
-    class_ids = list(TARGET_CLASSES.keys())
-    class_cols = [4 + cid for cid in class_ids]
-    target_scores = predictions[:, class_cols]
+    # Kandydaci w formacie (x1, y1, x2, y2, confidence, class_id)
+    candidates: list[tuple[int, int, int, int, float, int]] = []
 
-    best_col_idx = np.argmax(target_scores, axis=1)
-    best_scores = target_scores[np.arange(len(predictions)), best_col_idx]
+    if preds.shape[1] == 6:
+        # Format end-to-end (N, 6): [x1, y1, x2, y2, confidence, class_id]
+        for row in preds:
+            x1_pad, y1_pad, x2_pad, y2_pad, score, cid_float = row[:6]
+            cid = int(round(float(cid_float)))
+            conf = float(score)
 
-    mask = best_scores >= conf_threshold
-    filtered_preds = predictions[mask]
-    filtered_scores = best_scores[mask]
-    filtered_cids = [class_ids[i] for i in best_col_idx[mask]]
+            if cid not in TARGET_CLASSES or conf < conf_threshold:
+                continue
 
-    if len(filtered_preds) == 0:
-        return image, []
+            x1 = int(max(0, round((float(x1_pad) - pad_x) / scale)))
+            y1 = int(max(0, round((float(y1_pad) - pad_y) / scale)))
+            x2 = int(min(orig_w, round((float(x2_pad) - pad_x) / scale)))
+            y2 = int(min(orig_h, round((float(y2_pad) - pad_y) / scale)))
 
-    boxes = []
-    confidences = []
-    detected_cids = []
+            if x2 > x1 and y2 > y1:
+                candidates.append((x1, y1, x2, y2, conf, cid))
+    else:
+        # Surowy tensor Ultralytics (84, 8400) lub (8400, 84): [cx, cy, w, h, 80_klas]
+        if preds.shape[0] < preds.shape[1]:
+            preds = preds.T
 
-    for pred, score, cid in zip(filtered_preds, filtered_scores, filtered_cids):
-        cx, cy, bw, bh = pred[:4]
+        class_ids = list(TARGET_CLASSES.keys())
+        class_cols = [4 + cid for cid in class_ids]
+        target_scores = preds[:, class_cols]
 
-        x1 = int(max(0, (cx - bw / 2 - pad_x) / scale))
-        y1 = int(max(0, (cy - bh / 2 - pad_y) / scale))
-        x2 = int(min(orig_w, (cx + bw / 2 - pad_x) / scale))
-        y2 = int(min(orig_h, (cy + bh / 2 - pad_y) / scale))
+        best_col_idx = np.argmax(target_scores, axis=1)
+        best_scores = target_scores[np.arange(len(preds)), best_col_idx]
 
-        boxes.append([x1, y1, x2 - x1, y2 - y1])
-        confidences.append(float(score))
-        detected_cids.append(cid)
+        mask = best_scores >= conf_threshold
+        filtered_preds = preds[mask]
+        filtered_scores = best_scores[mask]
+        filtered_cols = best_col_idx[mask]
 
-    # Wspólny NMS zapobiega nakładaniu się ramek, gdy pojazd pasuje jednocześnie do 'car' i 'truck'
-    indices = cv2.dnn.NMSBoxes(boxes, confidences, conf_threshold, iou_threshold)
-    detections = []
+        boxes_xywh: list[tuple[int, int, int, int]] = []
+        confidences: list[float] = []
+        raw_candidates: list[tuple[int, int, int, int, float, int]] = []
 
-    for idx in np.array(indices).flatten().astype(int):
-        x, y, w, h = boxes[idx]
-        conf = confidences[idx]
-        cid = detected_cids[idx]
+        for pred, score, col_i in zip(filtered_preds, filtered_scores, filtered_cols):
+            cx, cy, bw, bh = pred[:4]
+            cid = class_ids[int(col_i)]
+            conf = float(score)
+
+            x1 = int(max(0, round((float(cx) - float(bw) / 2.0 - pad_x) / scale)))
+            y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - pad_y) / scale)))
+            x2 = int(min(orig_w, round((float(cx) + float(bw) / 2.0 - pad_x) / scale)))
+            y2 = int(min(orig_h, round((float(cy) + float(bh) / 2.0 - pad_y) / scale)))
+
+            if x2 > x1 and y2 > y1:
+                boxes_xywh.append((x1, y1, x2 - x1, y2 - y1))
+                confidences.append(conf)
+                raw_candidates.append((x1, y1, x2, y2, conf, cid))
+
+        if raw_candidates:
+            indices = cv2.dnn.NMSBoxes(
+                boxes_xywh, confidences, conf_threshold, iou_threshold
+            )
+            for idx in np.asarray(indices).reshape(-1).tolist():
+                candidates.append(raw_candidates[int(idx)])
+
+    detections: list[dict] = []
+
+    for x1, y1, x2, y2, conf, cid in candidates:
         class_info = TARGET_CLASSES[cid]
+        raw_color = class_info["color"]
+        raw_text_color = class_info["text_color"]
+        if not isinstance(raw_color, tuple) or not isinstance(raw_text_color, tuple):
+            continue
+
+        color: tuple[int, int, int] = raw_color
+        text_color: tuple[int, int, int] = raw_text_color
+        label = f"{class_info['cv_label']}: {conf:.0%}"
 
         detections.append(
             {
                 "class_id": cid,
-                "class_name": class_info["name"],
-                "bbox": (x, y, x + w, y + h),
+                "class_name": str(class_info["name"]),
+                "bbox": (x1, y1, x2, y2),
                 "confidence": conf,
             }
         )
 
-        color = class_info["color"]
-        text_color = class_info["text_color"]
-        label = f"{class_info['cv_label']}: {conf:.0%}"
-
-        cv2.rectangle(image, (x, y), (x + w, y + h), color, 2)
+        cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-        cv2.rectangle(image, (x, max(0, y - th - 8)), (x + tw + 6, y), color, -1)
+        cv2.rectangle(image, (x1, max(0, y1 - th - 8)), (x1 + tw + 6, y1), color, -1)
         cv2.putText(
             image,
             label,
-            (x + 3, max(th + 2, y - 4)),
+            (x1 + 3, max(th + 2, y1 - 4)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
             text_color,
