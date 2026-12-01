@@ -1,0 +1,5 @@
+# requirements.txt — Python 3.12 (64-bit)
+openvino>=2026.4.1       # Includes full YOLO26 acceleration on Intel GPU and NPU
+ultralytics>=8.4.92      # Required for YOLO26 weights and OpenVINO IR export
+opencv-python>=4.10.0    # Video capture and HUD rendering
+numpy>=1.26.4,<2.3.0     # Avoids breaking older CV helper libraries
