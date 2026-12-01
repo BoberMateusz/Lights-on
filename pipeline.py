@@ -1,13 +1,5 @@
 """
-Stan aut i decyzja "pojazd uprzywilejowany".
-
-Dla każdej klatki:
-1. observe()  - analizator mierzy światła w boxie auta (jedna klatka)
-2. historia   - pomiar trafia do obiektu Vehicle (okno ~1.5 s)
-3. assess()   - analizator ocenia okno -> p(miga)
-4. dowody     - p zamieniane na log-odds i dodawane do dowodów auta (stare wygasają)
-5. histereza  - UNKNOWN -> CONFIRMED przy evidence > on_thr,
-                  CONFIRMED -> UNKNOWN dopiero przy evidence < off_thr
+Stan aut i decyzja "pojazd uprzywilejowany" (Wersja wysoce czuła na realne pojazdy).
 """
 import math
 from collections import deque
@@ -17,7 +9,6 @@ import numpy as np
 
 
 def logit(p, eps=1e-3):
-    """Prawdopodobieństwo -> log-odds. 0.5 -> 0, 0.9 -> +2.2, 0.1 -> -2.2"""
     p = min(max(p, eps), 1 - eps)
     return math.log(p / (1 - p))
 
@@ -25,19 +16,19 @@ def logit(p, eps=1e-3):
 @dataclass
 class Vehicle:
     track_id: int
-    box: tuple                       # box z detektora (bez marginesu)
-    maxlen: int                      # długość okna historii (klatki)
+    box: tuple
+    maxlen: int
     grid: tuple = (4, 4)
-    evidence: float = 0.0            # log-odds "uprzywilejowany"
-    state: str = "UNKNOWN"           # UNKNOWN / CONFIRMED
-    last_p: float = 0.5              # ostatnia ocena okna
-    lamps: list = field(default_factory=list)        # [(x1, y1, x2, y2, 'r'/'b', Hz)]
-    blink_cells: list = field(default_factory=list)  # do debugowania
-    analyzed_box: tuple = None       # box z marginesem, w którym liczono siatkę
+    evidence: float = 0.0
+    state: str = "UNKNOWN"
+    last_p: float = 0.5
+    lamps: list = field(default_factory=list)
+    blink_cells: list = field(default_factory=list)
+    analyzed_box: tuple = None
     first_seen: int = 0
     last_seen: int = 0
-    prior_lo: float = 0.0            # log-odds priora (jak często auto jest uprzywilejowane)
-    consecutive_valid_frames: int = 0 # licznik ciągłości klatek stroboskopu
+    prior_lo: float = 0.0
+    consecutive_valid_frames: int = 0
 
     def __post_init__(self):
         self.r_hist = RingBuffer(self.maxlen, self.grid)
@@ -46,28 +37,19 @@ class Vehicle:
 
     @property
     def probability(self):
-        """Same dowody jako prawdopodobieństwo 0..1 (bez priora: nowe auto = 0.5)."""
         return 1 / (1 + math.exp(-self.evidence))
 
     @property
     def confidence(self):
-        """Pewność, że auto jest uprzywilejowane (0..1) = prior + zebrane dowody."""
         return 1 / (1 + math.exp(-(self.evidence + self.prior_lo)))
 
     @property
     def confidence_level(self):
-        """Słownie: 'wysoka' >= 0.8, 'srednia' >= 0.5, 'niska' >= 0.2, inaczej 'brak'."""
         c = self.confidence
         return "wysoka" if c >= 0.8 else "srednia" if c >= 0.5 else "niska" if c >= 0.2 else "brak"
 
 
 class RingBuffer:
-    """Okno ostatnich N tablic (wiersze, kolumny) bez alokacji przy każdej klatce.
-
-    Trik z podwójną długością: każdy element zapisujemy w dwóch miejscach
-    (pos i pos + N). Wtedy N ostatnich elementów w kolejności od najstarszego
-    to zawsze ciągły wycinek buf[pos : pos + N] - widok bez kopiowania."""
-
     def __init__(self, n, shape):
         self.n = n
         self.buf = np.zeros((2 * n, *shape), dtype=np.float32)
@@ -81,7 +63,7 @@ class RingBuffer:
         self.count = min(self.count + 1, self.n)
 
     def window(self):
-        if self.count < self.n:                 # bufor jeszcze się nie zapełnił
+        if self.count < self.n:
             return self.buf[:self.count]
         return self.buf[self.pos:self.pos + self.n]
 
@@ -98,16 +80,13 @@ def _inside(pt, b):
 
 
 class EmergencyPipeline:
-    def __init__(self, analyzer, fps=30.0, decay=0.95, l_min=-3.0, l_max=6.0,
-                 on_thr=2.2, off_thr=1.0, max_missing_s=0.2, assess_every=3, prior=0.05):
+    def __init__(self, analyzer, fps=30.0, decay=0.98, l_min=-3.0, l_max=6.0,
+                 on_thr=2.0, off_thr=0.8, max_missing_s=0.5, assess_every=2, prior=0.05):
         """
-        decay    - ile dowodu zostaje po każdej klatce (0.95 -> szybkie wygaszanie)
-        l_min/max - granice dowodów
-        on_thr   - próg wejścia w CONFIRMED
-        off_thr  - próg wyjścia z CONFIRMED
-        max_missing_s - po ilu sekundach niewidzenia usuwamy auto (domyślnie krótko 0.2s)
-        prior    - zakładany odsetek aut uprzywilejowanych
-        assess_every - ocena okna co N klatek.
+        Zoptymalizowany potok o wysokiej czułości:
+        - decay = 0.98 (wolniejsze wygaszanie dowodów, stabilniejszy stan)
+        - max_missing_s = 0.5 (pozwala przetrwać krótkie zasłonięcie pojazdu)
+        - assess_every = 2 (szybsza ocena co 2 klatki)
         """
         self.an = analyzer
         self.decay, self.l_min, self.l_max = decay, l_min, l_max
@@ -115,24 +94,18 @@ class EmergencyPipeline:
         self.max_missing = int(fps * max_missing_s)
         self.assess_every = assess_every
         self.prior_lo = logit(prior)
-        self.vehicles = {}           # track_id -> Vehicle
+        self.vehicles = {}
         self.frame_idx = 0
         self.fps = fps
 
     def process(self, frame, detections):
-        """
-        frame      - klatka BGR
-        detections - [(track_id, box)], box = (x1, y1, x2, y2)
-        Zwraca listę wszystkich aut.
-        """
         active_ids = {tid for tid, _ in detections}
 
-        # --- A/D: Natychmiastowe usuwanie aut, których nie ma w bieżących detekcjach (brak duchów)
+        # Czyszczenie śladów, których długo nie widać (ale z zachowaniem bufora 0.5s)
         for tid in list(self.vehicles.keys()):
-            if tid not in active_ids:
+            if tid not in active_ids and (self.frame_idx - self.vehicles[tid].last_seen > self.max_missing):
                 del self.vehicles[tid]
 
-        # --- A: obserwacja + ocena okna dla każdego auta
         scored = []
         for tid, box in detections:
             v = self.vehicles.get(tid)
@@ -157,7 +130,6 @@ class EmergencyPipeline:
                 v.r_hist.window(), v.b_hist.window(), v.blob_hist, obs["box"])
             scored.append([v, p])
 
-        # --- B: wymagamy fizycznie wykrytej lampy należącej do auta i ciągłości
         for item in scored:
             v, p = item
 
@@ -165,7 +137,7 @@ class EmergencyPipeline:
                 if p != 0.5:
                     item[1] = 0.47
                 v.blink_cells = []
-                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 2)
+                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1) # Łagodniejsze kara
                 continue
 
             keep = [
@@ -183,25 +155,25 @@ class EmergencyPipeline:
             if not keep:
                 item[1] = 0.47
                 v.blink_cells = []
-                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 2)
+                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
             else:
-                if p >= 0.70:
+                if p >= 0.65:  # Obniżony próg pewności pojedynczej oceny
                     v.consecutive_valid_frames += 1
                 else:
                     v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
 
             v.lamps = keep
 
-        # --- C: dowody, czasowa spójność oraz histereza
         k = self.assess_every
-        min_required_frames = int(self.fps * 0.8)  # Wymóg min. 0.8s ciągłego migania
+        # Skrócony wymóg ciągłości: wystarczy ok. 0.35 sekundy (np. 10-11 klatek) pewnego sygnału
+        min_required_frames = int(self.fps * 0.35)
 
         for v, p in scored:
             v.last_p = p
 
             effective_p = p
             if v.consecutive_valid_frames < min_required_frames:
-                effective_p = 0.47
+                effective_p = 0.48  # Lekko podbita neutralność
 
             v.evidence = float(np.clip(
                 v.evidence * self.decay ** k + logit(effective_p),
@@ -211,10 +183,9 @@ class EmergencyPipeline:
 
             if v.state == "UNKNOWN" and v.evidence > self.on_thr and v.consecutive_valid_frames >= min_required_frames:
                 v.state = "CONFIRMED"
-            elif v.state == "CONFIRMED" and (v.evidence < self.off_thr or v.consecutive_valid_frames < min_required_frames / 2):
+            elif v.state == "CONFIRMED" and (v.evidence < self.off_thr or v.consecutive_valid_frames < 2):
                 v.state = "UNKNOWN"
 
-        # --- D: sprzątanie aut, których dawno nie widać
         for tid in [t for t, v in self.vehicles.items()
                     if self.frame_idx - v.last_seen > self.max_missing]:
             del self.vehicles[tid]
@@ -223,7 +194,6 @@ class EmergencyPipeline:
         return list(self.vehicles.values())
 
     def hold(self, n):
-        """Obsługa gubienia klatek (próbka-podtrzymanie)."""
         last = self.frame_idx - 1
         for v in self.vehicles.values():
             if v.last_seen != last or not len(v.r_hist) or not v.blob_hist:
@@ -238,5 +208,4 @@ class EmergencyPipeline:
         self.frame_idx += n
 
     def confirmed(self):
-        """Auta uznane za uprzywilejowane."""
         return [v for v in self.vehicles.values() if v.state == "CONFIRMED"]
