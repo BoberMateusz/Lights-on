@@ -99,11 +99,17 @@ def open_source(source: str):
 
 
 # --------------------------------------------------------------------- rysunek
-def draw_hud(vis, device, fps_now, n_visible, emergency):
+def draw_hud(vis, device, fps_now, n_visible, emergency, skipped, total_frames):
     h = vis.shape[0]
-    cv2.rectangle(vis, (10, 10), (560, 44), (20, 20, 20), -1)
-    cv2.putText(vis, f"Device: {device} | FPS: {fps_now:.1f} | Pojazdy: {n_visible}",
-                (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 180), 2)
+    skip_pct = (100.0 * skipped / total_frames) if total_frames > 0 else 0.0
+    hud_text = (
+        f"Device: {device} | FPS: {fps_now:.1f} | "
+        f"Pojazdy: {n_visible} | Pominiete klatki: {skipped} ({skip_pct:.1f}%)"
+    )
+    (tw, _), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+    cv2.rectangle(vis, (10, 10), (26 + tw, 44), (20, 20, 20), -1)
+    cv2.putText(vis, hud_text, (18, 33),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 180), 2)
     if emergency:
         cv2.rectangle(vis, (10, h - 50), (330, h - 10), (0, 0, 200), -1)
         cv2.putText(vis, "POJAZD UPRZYWILEJOWANY", (18, h - 22),
@@ -115,6 +121,7 @@ def run(args) -> None:
     cap, live = open_source(args.source)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     grid = tuple(args.grid)
+    frame_no, skipped_frames, prev_confirmed = 0, 0, set()
 
     detector = build_detector(args)
     analyzer = build_analyzer(fps, grid)
@@ -144,34 +151,52 @@ def run(args) -> None:
           f"urządzenie: {detector.device} | siatka: {grid}")
     try:
         while True:
+            # 1. Skip frames if computation fell behind wall-clock time
+            if t_start is not None and not paused:
+                expected_frame = int((time.perf_counter() - t_start) * fps)
+                skip = max(0, expected_frame - frame_no)
+                if skip > 0:
+                    actual_skip = 0
+                    end_of_video = False
+                    if live:
+                        actual_skip = skip
+                    else:
+                        for _ in range(skip):
+                            if not cap.grab():
+                                end_of_video = True
+                                break
+                            actual_skip += 1
+                    if actual_skip > 0:
+                        skipped_frames += actual_skip
+                        pipeline.hold(actual_skip)
+                        frame_no += actual_skip
+                    if end_of_video:
+                        break
+                    pipeline.hold(skip)  # keep blink Hz time-axis accurate
+                    frame_no += skip
+
             ok, frame = cap.read()
             if not ok:
                 break
+
             now = time.perf_counter()
             if t_start is None:
                 t_start = t_prev = now
 
-            # kamera nie czeka na nas: jeśli nie nadążamy, uzupełniamy historię
-            # świateł powtórzonym pomiarem, żeby oś czasu (a więc Hz) została prawdziwa
-            if live:
-                gap = int((now - t_start) * fps) - pipeline.frame_idx
-                if gap >= 1:
-                    pipeline.hold(min(gap, int(fps)))
-
-            # tryb nocny: niższy próg detekcji, gdy klatka jest ciemna (sprawdzane co 15 kl.)
+            # Tryb nocny
             if night_mode_on and frame_no % 15 == 0:
                 gray = cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY)
                 night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
-            # 1) auta  2) boxy bez duchów i bez maski własnego auta  3) światła + decyzja
+            # Detekcja i analiza świateł
             _, stats, _ = detector.process_frame(frame)
             boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
             vehicles = pipeline.process(frame, list(boxes.items()))
             visible = [v for v in vehicles if v.last_seen == pipeline.frame_idx - 1]
             confirmed = [v for v in visible if v.state == "CONFIRMED"]
 
-            # zdarzenia w konsoli (nie każda klatka)
+            # Zdarzenia w konsoli
             ids = {v.track_id for v in confirmed}
             for v in confirmed:
                 first, best = confirmed_log.get(v.track_id, (frame_no, 0.0))
@@ -188,7 +213,9 @@ def run(args) -> None:
                                      separators=(",", ":"))
                 json_file.write(compact + "\n")
 
-            # rysowanie tylko gdy komuś potrzebne
+            # Rysowanie i synchronizacja zegara (program nigdy nie przyspiesza)
+            target_time = t_start + (frame_no + 1) / fps
+
             if writer is not None or not args.no_show:
                 vis = frame.copy()
                 for v in visible:
@@ -197,7 +224,15 @@ def run(args) -> None:
                 inst = 1.0 / max(1e-6, t_now - t_prev)
                 smooth_fps = inst if not smooth_fps else 0.9 * smooth_fps + 0.1 * inst
                 t_prev = t_now
-                draw_hud(vis, detector.device, smooth_fps, len(visible), bool(confirmed))
+                draw_hud(
+                    vis,
+                    detector.device,
+                    smooth_fps,
+                    len(visible),
+                    bool(confirmed),
+                    skipped_frames,
+                    frame_no + 1,
+                )
                 if writer is not None:
                     writer.write(vis)
                 if not args.no_show:
@@ -207,7 +242,10 @@ def run(args) -> None:
                         m = np.zeros_like(frame)
                         m[red > 0], m[blue > 0] = (0, 0, 255), (255, 0, 0)
                         cv2.imshow("maski", m)
-                    key = cv2.waitKey(0 if paused else 1) & 0xFF
+
+                    # Czekaj w waitKey dokładnie tyle, ile zostało do kolejnej klatki
+                    wait_ms = max(1, int((target_time - time.perf_counter()) * 1000))
+                    key = cv2.waitKey(0 if paused else wait_ms) & 0xFF
                     if key == ord("q"):
                         break
                     elif key == ord(" "):
@@ -219,13 +257,17 @@ def run(args) -> None:
                         if not show_masks:
                             cv2.destroyWindow("maski")
 
-            # plik w tempie nagrania (kamera i tak jest w swoim tempie)
-            if args.realtime and not live:
-                time.sleep(max(0.0, t_start + (frame_no + 1) / fps - time.perf_counter()))
+            if paused:
+                # Przesuń zegar podczas pauzy, żeby po wznowieniu nie pominąć klatek
+                t_start = time.perf_counter() - (frame_no + 1) / fps
+            elif args.no_show:
+                # Tryb bez okna: śpij do czasu kolejnej klatki
+                time.sleep(max(0.0, target_time - time.perf_counter()))
 
             frame_no += 1
             if args.max_frames and frame_no >= args.max_frames:
                 break
+
     except KeyboardInterrupt:
         pass
     finally:
@@ -237,14 +279,14 @@ def run(args) -> None:
         cv2.destroyAllWindows()
 
     elapsed = (time.perf_counter() - t_start) if t_start else 0.0
-    print(f"\nPrzetworzono {frame_no} klatek w {elapsed:.1f}s "
-          f"({frame_no / elapsed:.1f} FPS)." if elapsed else "\nBrak klatek.")
-    if confirmed_log:
-        print("Pojazdy uprzywilejowane:")
-        for tid, (first, best) in sorted(confirmed_log.items()):
-            print(f"  #{tid}: od klatki {first} ({first / fps:.1f}s), max pewność {best:.0%}")
+    if elapsed and frame_no > 0:
+        processed_frames = frame_no - skipped_frames
+        skip_pct = 100.0 * skipped_frames / frame_no
+        print(f"\nPrzetworzono {processed_frames}/{frame_no} klatek w {elapsed:.1f}s "
+              f"({processed_frames / elapsed:.1f} FPS) | "
+              f"Pominięte: {skipped_frames} ({skip_pct:.1f}%).")
     else:
-        print("Nie wykryto pojazdów uprzywilejowanych.")
+        print("\nBrak klatek.")
 
 
 def parse_args(argv=None):
