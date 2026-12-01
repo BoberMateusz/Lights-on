@@ -47,14 +47,14 @@ RED_HSV_HI1 = (10, 255, 255)
 RED_HSV_LO2 = (170, 100, 190)
 RED_HSV_HI2 = (180, 255, 255)
 
-BLUE_H_RANGE = (80, 150)                         # Zakres H dla niebieskiego stroboskopu (obejmuje turkus i fiolet LED)
+BLUE_H_RANGE = (90, 135)                         # Zakres H niebieskiego (bez turkusu krzyży aptek <90 i fioletu neonów >135)
 BLUE_S_MIN = 80
 BLUE_V_MIN = 200
 
 # Progi oceny prawdopodobieństwa (Probability / Confidence Level)
 P_COUNTERPHASE = 0.90                            # Czerwony/niebieski lub niebieski/niebieski w naprzemiennej fazie
 P_BLUE_MULTI = 0.80                              # Niebieski błyskający w kilku komórkach siatki
-P_SINGLE_BLUE = 0.60                             # Miga tylko 1 niebieska komórka
+P_SINGLE_BLUE = 0.505                            # Miga tylko 1 niebieska komórka
 P_RED_ONLY = 0.50                                # Miga tylko czerwony (kierunkowskaz / awaryjne)
 P_NO_BLINK = 0.47                                # Brak rozpoznanego wzorca migania
 
