@@ -103,7 +103,7 @@ def _inside(pt, b):
 
 class EmergencyPipeline:
     def __init__(self, analyzer, fps=30.0, decay=0.99, l_min=-3.0, l_max=6.0,
-                 on_thr=3.0, off_thr=1.0, max_missing_s=1.0, assess_every=3, prior=0.05):
+                 on_thr=2.2, off_thr=1.0, max_missing_s=1.0, assess_every=3, prior=0.05):
         """
         decay    - ile dowodu zostaje po każdej klatce (0.99 -> wygasa w ~1-2 s)
         l_min/max - granice dowodów; l_min nie pozwala zakopać się zbyt głęboko w minusie
@@ -157,33 +157,47 @@ class EmergencyPipeline:
                 v.r_hist.window(), v.b_hist.window(), v.blob_hist, obs["box"])
             scored.append([v, p])
 
-        # --- B: które migające lampy naprawdę należą do auta
-        # - lampa w całości nad dachem (w marginesie) to zwykle światła z tła,
-        # - powiększony box może zahaczyć o lampy sąsiada: lampę zostawiamy przy aucie,
-        #   w którego oryginalnym boxie leży jej środek (gdy żaden - przy wszystkich).
+        # --- B: wymagamy fizycznie wykrytej lampy należącej do auta
         for item in scored:
             v, p = item
+
+            # Same migające komórki nie wystarczą.
+            # Musi istnieć konkretna wykryta plama światła.
             if not v.lamps:
-                continue
-            keep = [l for l in v.lamps
-                    if l[3] >= v.box[1]          # lampa musi dotykać auta: sama poświata
-                                                 # nad dachem to zwykle tło (latarnie)
-                    and (_inside(_center(l), v.box)
-                         or not any(_inside(_center(l), o.box)
-                                    for o, _ in scored if o is not v))]
-            if not keep:                 # żadna migająca lampa nie należy do tego auta
                 item[1] = 0.47
                 v.blink_cells = []
-            v.lamps = keep
+                continue
 
+            keep = [
+                l for l in v.lamps
+                if l[3] >= v.box[1]
+                   and (
+                           _inside(_center(l), v.box)
+                           or not any(
+                       _inside(_center(l), o.box)
+                       for o, _ in scored if o is not v
+                   )
+                   )
+            ]
+
+            if not keep:
+                item[1] = 0.47
+                v.blink_cells = []
+
+            v.lamps = keep
         # --- C: dowody + histereza
-        # Ocena co k klatek liczy się jak k ocen co klatkę: wygaszanie decay^k,
-        # dowód k * logit(p) - dzięki temu dynamika (czasy wejścia/wyjścia) się nie zmienia.
+        # Każde okno dodaje dokładnie jeden dowód.
         k = self.assess_every
+
         for v, p in scored:
             v.last_p = p
-            v.evidence = float(np.clip(v.evidence * self.decay ** k + k * logit(p),
-                                       self.l_min, self.l_max))
+
+            v.evidence = float(np.clip(
+                v.evidence * self.decay ** k + logit(p),
+                self.l_min,
+                self.l_max
+            ))
+
             if v.state == "UNKNOWN" and v.evidence > self.on_thr:
                 v.state = "CONFIRMED"
             elif v.state == "CONFIRMED" and v.evidence < self.off_thr:
