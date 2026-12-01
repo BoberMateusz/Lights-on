@@ -1,5 +1,5 @@
 """
-Analizator świateł (USA & EU): obsługa stroboskopów w grillu, reflektorach oraz na dachu.
+Analizator świateł (USA & EU): analiza górnej połowy pojazdu (dach, grill, reflektory, deska).
 """
 import cv2
 import numpy as np
@@ -160,16 +160,16 @@ class LightBlinkDetector:
         return 0.0
 
     def observe(self, frame, box):
-        """Analiza całą sylwetkę pojazdu (w tym grill, reflektory i dach)."""
+        """Analiza górne 50% pojazdu (odrzucamy dolne światła stopu i zderzak)."""
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
 
         x1, y1, x2, y2 = map(int, box) if box is not None else (0, 0, frame.shape[1], frame.shape[0])
         bw, bh = x2 - x1, y2 - y1
 
-        # Analizujemy od góry do 85% wysokości auta (pomijamy tylko sam dół z kołami i odbiciami drogi)
+        # Zmieniono z 0.85 na 0.50 -> Analizujemy wyłącznie górne 50% wysokości pojazdu
         if box is not None:
-            scan_y2 = y1 + int(bh * 0.85)
+            scan_y2 = y1 + int(bh * 0.50)
             crop = frame[y1:scan_y2, x1:x2]
             analyzed_box = (x1, y1, x2, scan_y2)
         else:
@@ -224,7 +224,6 @@ class LightBlinkDetector:
         red_cells = sigs_by_color["r"]
         white_cells = sigs_by_color["w"]
 
-        # Sprawdzanie korelacji (wykrywanie przeciwfazy / wig-wags)
         min_corr = 0.0
         color_pairs = [("r", "b"), ("r", "w"), ("b", "w"), ("r", "r"), ("w", "w")]
         for c1, c2 in color_pairs:
