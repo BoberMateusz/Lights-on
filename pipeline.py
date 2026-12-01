@@ -10,6 +10,7 @@ Dla każdej klatki:
                   CONFIRMED -> UNKNOWN dopiero przy evidence < off_thr
 """
 import math
+import time
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -42,6 +43,7 @@ class Vehicle:
         self.r_hist = RingBuffer(self.maxlen, self.grid)
         self.b_hist = RingBuffer(self.maxlen, self.grid)
         self.blob_hist = deque(maxlen=self.maxlen)
+        self.t_hist = deque(maxlen=self.maxlen)
 
     @property
     def probability(self):
@@ -125,36 +127,50 @@ class EmergencyPipeline:
         self.vehicles = {}           # track_id -> Vehicle
         self.frame_idx = 0
 
-    def process(self, frame, detections):
-        """
-        frame      - klatka BGR
-        detections - [(track_id, box)], box = (x1, y1, x2, y2) albo None (cała klatka)
-        Zwraca listę wszystkich aut (także niewidocznych w tej klatce, ale jeszcze
-        nieusuniętych - sprawdź v.last_seen == pipeline.frame_idx - 1).
-        """
-        # --- A: obserwacja + ocena okna dla każdego auta
+    def process(self, frame, detections, timestamp: float | None = None):
+        now = timestamp if timestamp is not None else time.perf_counter()
+        precomputed_masks = (
+            self.an.prepare_frame(frame)
+            if detections and hasattr(self.an, "prepare_frame")
+            else None
+        )
+
         scored = []
         for tid, box in detections:
             v = self.vehicles.get(tid)
             if v is None:
-                v = self.vehicles[tid] = Vehicle(tid, box, self.an.buffer_size,
-                                                 grid=self.an.grid,
-                                                 first_seen=self.frame_idx,
-                                                 prior_lo=self.prior_lo)
+                v = self.vehicles[tid] = Vehicle(
+                    tid, box, self.an.buffer_size,
+                    grid=self.an.grid,
+                    first_seen=self.frame_idx,
+                    prior_lo=self.prior_lo,
+                )
             v.box, v.last_seen = box, self.frame_idx
-            obs = self.an.observe(frame, box)
+
+            obs = (
+                self.an.observe(frame, box, precomputed_masks=precomputed_masks)
+                if precomputed_masks is not None
+                else self.an.observe(frame, box)
+            )
             if obs is None:
                 continue
+
             v.analyzed_box = obs["box"]
             v.r_hist.append(obs["r"])
             v.b_hist.append(obs["b"])
             v.blob_hist.append(obs["blobs"])
-            # ocena co assess_every klatek (każde auto w innej "fazie", żeby
-            # obciążenie rozkładało się równo na klatki)
+            v.t_hist.append(now)
+
             if (self.frame_idx - v.first_seen) % self.assess_every:
                 continue
+
             p, v.lamps, v.blink_cells = self.an.assess(
-                v.r_hist.window(), v.b_hist.window(), v.blob_hist, obs["box"])
+                v.r_hist.window(),
+                v.b_hist.window(),
+                v.blob_hist,
+                obs["box"],
+                timestamps=v.t_hist,
+            )
             scored.append([v, p])
 
         # --- B: wymagamy fizycznie wykrytej lampy należącej do auta
@@ -214,22 +230,8 @@ class EmergencyPipeline:
         self.frame_idx += 1
         return list(self.vehicles.values())
 
-    def hold(self, n):
-        """n klatek pominiętych (program nie nadążył, jak bufor kamery gubiący klatki).
-        Analiza migania zakłada próbki co 1/fps, więc dziury w historii zawyżyłyby
-        liczone Hz. Zamiast dziury powtarzamy ostatni pomiar każdego widocznego auta
-        (próbka-podtrzymanie) - oś czasu historii zostaje prawdziwa."""
-        last = self.frame_idx - 1
-        for v in self.vehicles.values():
-            if v.last_seen != last or not len(v.r_hist) or not v.blob_hist:
-                continue
-            r, b = v.r_hist.window()[-1].copy(), v.b_hist.window()[-1].copy()
-            blobs = v.blob_hist[-1]
-            for _ in range(n):
-                v.r_hist.append(r)
-                v.b_hist.append(b)
-                v.blob_hist.append(blobs)
-            v.last_seen = last + n
+    def hold(self, n: int):
+        """Advances frame counter on dropped live frames without fabricating flat plateaus."""
         self.frame_idx += n
 
     def confirmed(self):

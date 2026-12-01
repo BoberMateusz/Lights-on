@@ -10,7 +10,8 @@ MODEL_NAME = "yolo26n.pt"                       # Model bazowy YOLO: yolo26n.pt,
 MODEL_DIR = Path("yolo26n_openvino_model")
 MODEL_XML = MODEL_DIR / "yolo26n.xml"
 OPENVINO_DEVICE = "GPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
-INPUT_SIZE = (640, 640)                         # Rozdzielczość wejściowa dla sieci OpenVINO (np. 640x640 lub 1280x1280)
+INPUT_SIZE = (640, 640)
+OPENVINO_CACHE_DIR = Path(".ov_cache")            # Cache compiled GPU/NPU kernels for instant startup# Rozdzielczość wejściowa dla sieci OpenVINO (np. 640x640 lub 1280x1280)
 
 # Klucze COCO mapowane do jednolitej kategorii 'Vehicle'
 # 2: car, 3: motorcycle, 5: bus (dostawcze/karetki), 7: truck
@@ -40,6 +41,12 @@ WINDOW_SECONDS = 1.5                             # Długość okna czasowego ana
 GRID_SIZE = (4, 4)                               # Podział wycinka dachu (wiersze, kolumny)
 TOP_MARGIN = 0.15                                # Margines rozszerzenia ramki w górę (dla belki świetlnej)
 MIN_BOX_WIDTH_PX = 40                            # Minimalna szerokość ramki auta (px) do analizy stroboskopowej
+
+TOPHAT_KERNEL_PX = 31                            # Fixed kernel size (px) for full-frame blue top-hat filter
+WHITE_CORE_S_MAX = 55                            # Max saturation for overexposed white LED center
+WHITE_CORE_V_MIN = 245                           # Min brightness for overexposed white LED center
+ROOF_ZONE_RATIO = 0.45                           # Top 45% of expanded box counts as roof/lightbar zone
+LOWER_ZONE_WEIGHT = 0.50                         # Downweight blinks detected only in lower body (taillights/indicators)
 
 # Progi kolorów HSV
 RED_HSV_LO1 = (0, 100, 190)

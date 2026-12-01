@@ -20,6 +20,7 @@ Najlepszy tracker (CSRT) wymaga: pip install opencv-contrib-python
 import argparse
 import sys
 import time
+import config
 from collections import deque
 
 import cv2
@@ -37,47 +38,7 @@ class LightBlinkDetector:
                  p_red_only=0.50, p_single=0.505,
                  top_margin=0.25, blue_h=(90, 135), min_cycles=2,
                  s_min_blue=80, v_min_blue=200,
-                 p_blue_multi=0.80, tophat=20, tophat_k=0.3):
-        """
-        min_history_s - po ilu sekundach historii zaczynamy decydować (wcześniej 1.5 s)
-        p_red_only    - ocena, gdy miga TYLKO czerwony. Domyślnie 0.5 = brak dowodu (nie karzemy
-                        radiowozu, gdy w danym oknie widać tylko jego tylne światła),
-                        bo w Europie sygnały uprzywilejowane są niebieskie, a migający
-                        czerwono-pomarańczowy to zwykle kierunkowskaz albo awaryjne
-                        (pomarańcz w nocy przepala się do czerwonego). Dla USA podnieś.
-        p_single      - ocena, gdy miga tylko JEDNA niebieska komórka. Belka/lampy
-                        radiowozu prawie zawsze zajmują kilka komórek (lewa/prawa
-                        lampa), a pojedyncza migocząca plamka to często latarnia
-                        w tle (apteka, neon, odbicie). 0.505 = sama NIE potwierdzi auta
-                        (stan ustalony dowodów: logit(p)/(1-decay^3) < on_thr), tylko
-                        dokłada się do innych dowodów
-        min_box_w     - minimalna szerokość boxa (px); mniejsze auta są za małe,
-                        żeby wiarygodnie ocenić światła - nie liczymy ich wcale
-        blue_h        - zakres odcienia niebieskiego (H w OpenCV, 0-179). Od 90, bo 80-90 to
-                        turkus/zieleń animowanych krzyży aptek; do 135, bo wyżej fiolet neonów
-        s_min_blue,
-        v_min_blue    - progi nasycenia/jasności TYLKO dla niebieskiego (łagodniejsze niż
-                        dla czerwonego): niebieska lampa ma przepalony, blady środek,
-                        a niebieski jest w obrazie z natury ciemniejszy (mniejsze V)
-        tophat,
-        tophat_k      - filtr "lokalnego maksimum": piksel niebieskiego musi być jaśniejszy
-                        od swojego otoczenia o >= tophat (skala V 0-255). Otoczenie to okno
-                        o średnicy tophat_k * szerokość auta. Usuwa niebo i niebieski lakier,
-                        które przy łagodnych progach S/V łapały się w maskę. 0 = wyłączony
-        p_blue_multi  - ocena, gdy niebieski miga w kilku komórkach (bez czerwonego)
-        min_cycles    - ile co najmniej zapaleń musi być w oknie, żeby uznać miganie
-        top_margin    - o jaką część wysokości boxa rozszerzyć go w górę
-                        (detektor aut często ucina belkę na dachu)
-        min_depth     - minimalna głębokość migania (max-min)/max: lampa, która miga,
-                        prawie gaśnie (~1.0); stałe światło z drganiem boxa ~0.1
-        min_blob_area - minimalne pole (px) plamy światła, mniejsze = szum
-        grid     - (wiersze, kolumny) siatki, na którą dzielimy box
-        v_min    - minimalna jasność piksela (V w HSV) czerwonego światła
-        s_min    - minimalne nasycenie (S) czerwonego światła
-        red_h    - czerwony to odcień H w 0..red_h oraz 180-red_h..180 (OpenCV: H 0-180)
-        min_lit  - ułamek pikseli komórki, od którego komórka "ma światło"
-        min_amp  - minimalna zmiana sygnału komórki w oknie, poniżej = szum
-        """
+                 p_blue_multi=0.80, tophat=20, tophat_px=config.TOPHAT_KERNEL_PX):
         self.fps = fps
         self.buffer_size = max(4, int(fps * window_seconds))
         self.grid = grid
@@ -96,45 +57,45 @@ class LightBlinkDetector:
         self.s_min_blue, self.v_min_blue = s_min_blue, v_min_blue
         self.p_blue_multi = p_blue_multi
         self.tophat = tophat
-        self.tophat_k = tophat_k
+        self.tophat_px = tophat_px | 1
         self.min_cycles = min_cycles
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-
+        self._halo_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        self._tophat_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (self.tophat_px, self.tophat_px))
     # ---------------------------------------------------------------- 1 klatka
-    def masks(self, bgr):
+    def masks(self, bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
-        # Czerwony - szerszy zakres odcienia (0..red_h i 180-red_h..180), niższe progi S i V.
-        # Uwaga: może wykrywać więcej zwykłych czerwonych świateł.
         red = (
-                cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.red_h, 255, 255)) |
-                cv2.inRange(hsv, (180 - self.red_h, self.s_min, self.v_min), (180, 255, 255))
+            cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.red_h, 255, 255)) |
+            cv2.inRange(hsv, (180 - self.red_h, self.s_min, self.v_min), (180, 255, 255))
         )
 
-        # Niebieski - dotychczasowe ustawienia
         blue = cv2.inRange(
             hsv,
             (self.blue_h[0], self.s_min_blue, self.v_min_blue),
-            (self.blue_h[1], 255, 255)
+            (self.blue_h[1], 255, 255),
         )
 
-        # Filtr lokalnego maksimum jasności dla niebieskich lamp
         if self.tophat and cv2.countNonZero(blue):
-            k = max(5, int(self.tophat_k * bgr.shape[1]) | 1)
-
-            ker = cv2.getStructuringElement(
-                cv2.MORPH_RECT, (k, k)
-            )
-
-            th = cv2.morphologyEx(
-                hsv[:, :, 2],
-                cv2.MORPH_TOPHAT,
-                ker
-            )
-
+            th = cv2.morphologyEx(hsv[:, :, 2], cv2.MORPH_TOPHAT, self._tophat_kernel)
             blue &= (th >= self.tophat).astype(np.uint8) * 255
 
+        # Recover overexposed white LED centers touching a verified blue strobe halo
+        if cv2.countNonZero(blue):
+            white_core = (
+                (hsv[:, :, 1] <= config.WHITE_CORE_S_MAX) &
+                (hsv[:, :, 2] >= config.WHITE_CORE_V_MIN)
+            ).astype(np.uint8) * 255
+            if cv2.countNonZero(white_core):
+                blue_halo = cv2.dilate(blue, self._halo_kernel, iterations=1)
+                blue = cv2.bitwise_or(blue, cv2.bitwise_and(white_core, blue_halo))
+
         return red, blue
+
+    def prepare_frame(self, frame: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Computes red and blue masks once per frame for fast ROI slicing."""
+        return self.masks(frame)
 
     def _cells(self, mask):
         """Ułamek świecących pikseli w każdej komórce -> tablica (wiersze, kolumny).
@@ -173,82 +134,88 @@ class LightBlinkDetector:
         return sum(P[:, di:di + rows, dj:dj + cols]
                    for di in range(3) for dj in range(3))
 
-    def _blink_hz(self, sig):
+    def _blink_hz(self, sig: np.ndarray, timestamps: np.ndarray | None = None) -> float:
         sig = np.asarray(sig)
         lo, hi = sig.min(), sig.max()
         amp = hi - lo
         if amp < self.min_amp or amp / (hi + 1e-9) < self.min_depth:
             return 0.0
-        on_t, off_t = lo + 0.6 * amp, lo + 0.3 * amp      # histereza
+        on_t, off_t = lo + 0.6 * amp, lo + 0.3 * amp
         state, rising = sig[0] > on_t, 0
         for v in sig[1:]:
             if not state and v > on_t:
                 state, rising = True, rising + 1
             elif state and v < off_t:
                 state = False
-        if rising < self.min_cycles:       # jedno zapalenie to jeszcze nie miganie
+        if rising < self.min_cycles:
             return 0.0
-        return rising / (len(sig) / self.fps)
 
-    def observe(self, frame, box):
-        """JEDNA klatka, bez pamięci.
-        box - (x1, y1, x2, y2) auta albo None = cała klatka.
-        Zwraca dict albo None (box za mały):
-          r, b   - ułamek świecących pikseli w komórkach siatki (wiersze, kolumny)
-          blobs  - plamy światła [(x1, y1, x2, y2, 'r'/'b')] znormalizowane 0..1 do boxa
-          box    - analizowany box (z marginesem w górę, przycięty do klatki)"""
+        if timestamps is not None and len(timestamps) >= 2:
+            duration = float(timestamps[-1] - timestamps[0])
+            if duration <= 1e-3:
+                return 0.0
+        else:
+            duration = len(sig) / self.fps
+
+        return rising / duration
+
+    def observe(self, frame, box, precomputed_masks: tuple[np.ndarray, np.ndarray] | None = None):
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
         if box is not None and self.top_margin:
             x1, y1, x2, y2 = box
             box = (x1, y1 - self.top_margin * (y2 - y1), x2, y2)
-        crop, box = self._crop(frame, box)
+
+        _, box = self._crop(frame, box)
+        x1, y1, x2, y2 = box
         rows, cols = self.grid
-        if crop.shape[0] < rows or crop.shape[1] < cols:
+        if (y2 - y1) < rows or (x2 - x1) < cols:
             return None
-        bw, bh = box[2] - box[0], box[3] - box[1]
-        red, blue = self.masks(crop)
-        blobs = [(x1 / bw, y1 / bh, x2 / bw, y2 / bh, key)
-                 for key, mask in (("r", red), ("b", blue))
-                 if cv2.countNonZero(mask)           # pusta maska -> nie szukamy plam
-                 for x1, y1, x2, y2 in self._blobs(mask)]
+
+        bw, bh = x2 - x1, y2 - y1
+        if precomputed_masks is not None:
+            red = precomputed_masks[0][y1:y2, x1:x2]
+            blue = precomputed_masks[1][y1:y2, x1:x2]
+        else:
+            red, blue = self.masks(frame[y1:y2, x1:x2])
+
+        blobs = [
+            (bx1 / bw, by1 / bh, bx2 / bw, by2 / bh, key)
+            for key, mask in (("r", red), ("b", blue))
+            if cv2.countNonZero(mask)
+            for bx1, by1, bx2, by2 in self._blobs(mask)
+        ]
         return {"r": self._cells(red), "b": self._cells(blue), "blobs": blobs, "box": box}
 
-    def assess(self, r_hist, b_hist, blob_hist, box):
-        """Ocena okna czasowego. Historia przychodzi z zewnątrz (z obiektu auta).
-        box - analizowany box z ostatniej obserwacji (obs["box"]).
-        Zwraca (p, lamps, blink_cells):
-          p           - 0.5 za mało historii / 0.47 nie miga / p_single miga 1 komórka /
-                        p_blue_multi miga niebieski w kilku komórkach /
-                        0.9 przeciwfaza: czerwony-niebieski ALBO niebieski-niebieski
-                        (np. lewa/prawa niebieska lampa naprzemiennie) /
-                        p_red_only miga tylko czerwony
-          lamps       - boxy migających lamp [(x1, y1, x2, y2, 'r'/'b', Hz)]
-          blink_cells - migające komórki [(wiersz, kol, 'r'/'b', Hz)]"""
+    def assess(self, r_hist, b_hist, blob_hist, box, timestamps=None):
         if len(r_hist) < self.min_history:
             return 0.5, [], []
-        rows, cols = self.grid
-        # (czas, wiersze, kolumny); z bufora pierścieniowego przychodzi gotowa tablica
+
+        ts_arr = np.asarray(timestamps, dtype=np.float64) if timestamps is not None else None
         R = r_hist if isinstance(r_hist, np.ndarray) else np.stack(r_hist)
         B = b_hist if isinstance(b_hist, np.ndarray) else np.stack(b_hist)
+        rows, cols = self.grid
+
         blink_cells, best = [], {"r": None, "b": None}
-        blue_sigs = []                                     # sygnały migających niebieskich komórek
+        blue_sigs = []
+
         for key, S in (("r", R), ("b", B)):
             N = self._neighborhood(S)
-            amps = np.ptp(S, axis=0)                       # amplituda każdej komórki
+            amps = np.ptp(S, axis=0)
             for i, j in zip(*np.where(amps >= self.min_amp)):
-                hz = self._blink_hz(S[:, i, j])
-                # drugi warunek: suma z sąsiadami też musi migać - odrzuca stałe
-                # światło, które tylko przesuwa się między komórkami przy drganiu boxa
-                if (self.min_hz <= hz <= self.max_hz and
-                        self.min_hz <= self._blink_hz(N[:, i, j]) <= self.max_hz):
+                hz = self._blink_hz(S[:, i, j], ts_arr)
+                if (
+                    self.min_hz <= hz <= self.max_hz
+                    and self.min_hz <= self._blink_hz(N[:, i, j], ts_arr) <= self.max_hz
+                ):
                     blink_cells.append((int(i), int(j), key, round(hz, 1)))
                     if key == "b":
                         blue_sigs.append(S[:, i, j])
                     if best[key] is None or amps[i, j] > np.ptp(best[key]):
                         best[key] = S[:, i, j]
+
         if not blink_cells:
-            return 0.47, [], []                            # słaby dowód "przeciw"
+            return 0.47, [], []
 
         corr = 0.0
         sr, sb = best["r"], best["b"]
@@ -359,6 +326,13 @@ class LightBlinkDetector:
         if not lamps:
             p = 0.47
 
+        if lamps and bh > 0:
+            # Downweight flashes that appear exclusively in the lower body (taillights/turn signals)
+            has_roof_lamp = any(
+                ((ly1 + ly2) * 0.5 - y1) / bh <= config.ROOF_ZONE_RATIO for _, ly1, _, ly2, _, _ in lamps)
+            if not has_roof_lamp and p > 0.5:
+                p = 0.5 + (p - 0.5) * config.LOWER_ZONE_WEIGHT
+
         return p, lamps, blink_cells
 
 
@@ -397,12 +371,12 @@ class IouTracker:
     """Prosty tracker: łączy boxy z kolejnych klatek po największym IoU.
     Wystarcza, bo auta przesuwają się między klatkami o kilka pikseli."""
 
-    def __init__(self, iou_min=0.3, max_missing=10, smooth=0.5):
-        """smooth - wygładzanie boxa (0 = bez, 0.5 = pół nowego, pół starego).
-        Detektor bez wygładzania "drga" o kilka pikseli, a drgający box zmienia ilość
-        kolorowych pikseli w komórkach - to wyglądało jak miganie."""
-        self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
-        self.tracks = {}          # id -> [box, ile klatek niewidziany]
+    def __init__(self, iou_min=0.25, max_missing=10, smooth=0.35):
+        self.iou_min = iou_min
+        self.max_missing = max_missing
+        self.smooth = smooth
+        # tid -> {"box": (x1, y1, x2, y2), "missed": int, "vel": (vx, vy)}
+        self.tracks: dict[int, dict] = {}
         self.next_id = 1
 
     @staticmethod
@@ -414,33 +388,64 @@ class IouTracker:
         return inter / union if union > 0 else 0.0
 
     def update(self, boxes):
-        """boxes: [(x1, y1, x2, y2)] -> {id: box}"""
-        pairs = sorted(((self.iou(t[0], b), tid, bi)
-                        for tid, t in self.tracks.items() for bi, b in enumerate(boxes)),
-                       reverse=True)
+        predicted = {}
+        for tid, t in self.tracks.items():
+            bx1, by1, bx2, by2 = t["box"]
+            vx, vy = t["vel"]
+            predicted[tid] = (bx1 + vx, by1 + vy, bx2 + vx, by2 + vy)
+
+        pairs = sorted(
+            ((self.iou(pbox, b), tid, bi) for tid, pbox in predicted.items() for bi, b in enumerate(boxes)),
+            reverse=True,
+        )
         used_t, used_b, out = set(), set(), {}
-        for score, tid, bi in pairs:                  # zachłannie: najlepsze dopasowania
+
+        for score, tid, bi in pairs:
             if score < self.iou_min:
                 break
             if tid in used_t or bi in used_b:
                 continue
-            used_t.add(tid); used_b.add(bi)
-            old, new, a = self.tracks[tid][0], boxes[bi], self.smooth
-            box = tuple(a * o + (1 - a) * n for o, n in zip(old, new))
-            self.tracks[tid] = [box, 0]
-            out[tid] = box
-        for bi, b in enumerate(boxes):                # nowe auta
+            used_t.add(tid)
+            used_b.add(bi)
+
+            pbox = predicted[tid]
+            new_box = boxes[bi]
+            a = self.smooth
+            smoothed = tuple(a * o + (1.0 - a) * n for o, n in zip(pbox, new_box))
+
+            old_box = self.tracks[tid]["box"]
+            old_vx, old_vy = self.tracks[tid]["vel"]
+            inst_vx = ((smoothed[0] + smoothed[2]) - (old_box[0] + old_box[2])) * 0.5
+            inst_vy = ((smoothed[1] + smoothed[3]) - (old_box[1] + old_box[3])) * 0.5
+            new_vel = (0.5 * old_vx + 0.5 * inst_vx, 0.5 * old_vy + 0.5 * inst_vy)
+
+            self.tracks[tid] = {"box": smoothed, "missed": 0, "vel": new_vel}
+            out[tid] = smoothed
+
+        for bi, b in enumerate(boxes):
             if bi not in used_b:
-                self.tracks[self.next_id] = [b, 0]
+                self.tracks[self.next_id] = {"box": b, "missed": 0, "vel": (0.0, 0.0)}
                 out[self.next_id] = b
                 self.next_id += 1
-        for tid in list(self.tracks):                 # starzenie niedopasowanych
+
+        for tid in list(self.tracks):
             if tid not in out:
-                self.tracks[tid][1] += 1
-                if self.tracks[tid][1] > self.max_missing:
+                self.tracks[tid]["missed"] += 1
+                if self.tracks[tid]["missed"] > self.max_missing:
                     del self.tracks[tid]
+
         return out
 
+
+def filter_and_track_detections(detections: list[dict], iou_tracker: IouTracker, frame_shape: tuple) -> dict[int, tuple]:
+    """Filters ego-vehicle hood boxes and assigns class-agnostic track IDs."""
+    H, W = frame_shape[:2]
+    boxes = []
+    for d in detections:
+        x1, y1, x2, y2 = map(float, d["bbox"][:4])
+        if not _own_car(x1, y1, x2, y2, W, H):
+            boxes.append((x1, y1, x2, y2))
+    return iou_tracker.update(boxes)
 
 def _own_car(x1, y1, x2, y2, W, H):
     """Box własnego auta (maska, deska rozdzielcza widoczna w kadrze), a nie pojazd na drodze:

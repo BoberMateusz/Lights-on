@@ -13,6 +13,8 @@ import config
 from analytics import TrafficAnalytics
 from pipeline import EmergencyPipeline
 
+from json_exporter import build_frame_json
+
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
 
 
@@ -134,6 +136,29 @@ class SimpleIoUTracker:
         return updated_detections
 
 
+def filter_contained_boxes(
+    candidates: list[tuple[int, int, int, int, float, int]],
+    threshold: float = config.CONTAINMENT_THRESHOLD,
+) -> list[tuple[int, int, int, int, float, int]]:
+    """Removes smaller boxes nested >= threshold inside a larger vehicle box (e.g., wet-road reflections)."""
+    if len(candidates) <= 1:
+        return candidates
+
+    ordered = sorted(candidates, key=lambda c: (c[2] - c[0]) * (c[3] - c[1]), reverse=True)
+    kept: list[tuple[int, int, int, int, float, int]] = []
+
+    for cand in ordered:
+        x1, y1, x2, y2, _, _ = cand
+        area = max(1, (x2 - x1) * (y2 - y1))
+        is_nested = any(
+            (max(0, min(x2, kx2) - max(x1, kx1)) * max(0, min(y2, ky2) - max(y1, ky1))) / area >= threshold
+            for kx1, ky1, kx2, ky2, _, _ in kept
+        )
+        if not is_nested:
+            kept.append(cand)
+
+    return kept
+
 def ensure_openvino_model() -> Path:
     if config.MODEL_XML.exists():
         return config.MODEL_XML
@@ -147,19 +172,27 @@ def ensure_openvino_model() -> Path:
 
 
 class VehicleDetector:
-    """Kompiluje model OpenVINO i detektuje obiekty na klatce."""
+    """Compiles the OpenVINO model and returns filtered vehicle detections per frame."""
 
-    def __init__(self, model_path: Path, device: str = config.OPENVINO_DEVICE, conf_threshold: float = config.BASE_CONF_THRESHOLD, iou_threshold: float = config.IOU_NMS_THRESHOLD):
+    def __init__(
+        self,
+        model_path: Path,
+        device: str = config.OPENVINO_DEVICE,
+        conf_threshold: float = config.BASE_CONF_THRESHOLD,
+        iou_threshold: float = config.IOU_NMS_THRESHOLD,
+    ):
         self.device = device
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.input_size = config.INPUT_SIZE
-        self.tracker = SimpleIoUTracker()
         self.analytics = TrafficAnalytics()
 
         core = ov.Core()
+        config.OPENVINO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        core.set_property({"CACHE_DIR": str(config.OPENVINO_CACHE_DIR)})
+
         available = core.available_devices
-        if device == "GPU" and "GPU" not in available:
+        if device == "GPU" and not any(d.startswith("GPU") for d in available):
             print("Uwaga: Nie wykryto Intel GPU, przełączam na CPU.")
             self.device = "CPU"
 
@@ -198,7 +231,8 @@ class VehicleDetector:
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         return np.expand_dims(rgb.transpose(2, 0, 1), axis=0).astype(np.float32) / 255.0
 
-    def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, dict, list[tuple[int, tuple[int, int, int, int]]]]:
+    def process_frame(self, frame: np.ndarray) -> list[dict]:
+        """Returns clean, non-nested vehicle detections without internal tracking."""
         orig_h, orig_w = frame.shape[:2]
         input_tensor = self._preprocess(frame)
         top, _, left, _ = self._pad_offsets
@@ -213,6 +247,7 @@ class VehicleDetector:
         candidates: list[tuple[int, int, int, int, float, int]] = []
 
         if preds.shape[1] == 6:
+            # End-to-end model output: [x1, y1, x2, y2, confidence, class_id]
             for row in preds:
                 x1_pad, y1_pad, x2_pad, y2_pad, score, cid_float = row[:6]
                 cid = int(round(float(cid_float)))
@@ -227,6 +262,7 @@ class VehicleDetector:
                 if x2 > x1 and y2 > y1:
                     candidates.append((x1, y1, x2, y2, conf, cid))
         else:
+            # Raw YOLO tensor: (84, 8400) or (8400, 84) -> [cx, cy, w, h, 80_classes]
             if preds.shape[0] < preds.shape[1]:
                 preds = preds.T
 
@@ -252,7 +288,7 @@ class VehicleDetector:
                 conf = float(score)
 
                 x1 = int(max(0, round((float(cx) - float(bw) / 2.0 - left) / scale)))
-                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - pad_y) / scale))) if 'pad_y' in locals() else int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
+                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
                 x2 = int(min(orig_w, round((float(cx) + float(bw) / 2.0 - left) / scale)))
                 y2 = int(min(orig_h, round((float(cy) + float(bh) / 2.0 - top) / scale)))
 
@@ -268,22 +304,17 @@ class VehicleDetector:
                 for idx in np.asarray(indices).reshape(-1).tolist():
                     candidates.append(raw_candidates[int(idx)])
 
-        raw_detections: list[dict] = []
-        for x1, y1, x2, y2, conf, cid in candidates:
-            raw_detections.append(
-                {
-                    "class_id": cid,
-                    "class_name": TARGET_CLASSES[cid]["name"],
-                    "bbox": (x1, y1, x2, y2),
-                    "confidence": conf,
-                }
-            )
+        candidates = filter_contained_boxes(candidates, config.CONTAINMENT_THRESHOLD)
 
-        tracked = self.tracker.update(raw_detections)
-        stats = self.analytics.update(tracked)
-
-        pipeline_detections = [(det["track_id"], det["bbox"]) for det in stats["vehicles"]]
-        return frame, stats, pipeline_detections
+        return [
+            {
+                "class_id": cid,
+                "class_name": TARGET_CLASSES[cid]["name"],
+                "bbox": (x1, y1, x2, y2),
+                "confidence": conf,
+            }
+            for x1, y1, x2, y2, conf, cid in candidates
+        ]
 
 
 def main():

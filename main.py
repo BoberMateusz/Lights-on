@@ -29,12 +29,25 @@ import openvino as ov
 
 import config
 from detect_video import ALLOWED_VIDEO_EXTENSIONS, VehicleDetector, ensure_openvino_model
-from emergency_detector import IouTracker, LightBlinkDetector, draw_vehicle, team_boxes
+from emergency_detector import (
+    IouTracker,
+    LightBlinkDetector,
+    draw_vehicle,
+    filter_and_track_detections,
+)
 from json_exporter import build_frame_json
 from pipeline import EmergencyPipeline
 
 
 # ----------------------------------------------------------------- budowanie
+def apply_night_clahe(frame: np.ndarray) -> np.ndarray:
+    """Enhances contrast in low light for YOLO without altering HSV colors used by the strobe detector."""
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l_chan, a_chan, b_chan = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    enhanced_l = clahe.apply(l_chan)
+    return cv2.cvtColor(cv2.merge((enhanced_l, a_chan, b_chan)), cv2.COLOR_LAB2BGR)
+
 def resolve_device(requested: str) -> str:
     """AUTO -> GPU jeśli jest, inaczej CPU. Brakujące GPU/NPU -> CPU z komunikatem."""
     req = requested.upper()
@@ -133,6 +146,7 @@ def run(args) -> None:
         json_file = open(json_path, "w", encoding="utf-8", buffering=1)   # JSONL, 1 linia = 1 klatka
 
     night_mode_on = args.conf is None            # jawne -c wyłącza automatyczny tryb nocny
+    is_night = False
     base_conf = detector.conf_threshold
     paused, show_grid, show_masks = False, False, False
     frame_no, prev_confirmed = 0, set()
@@ -150,23 +164,24 @@ def run(args) -> None:
             if t_start is None:
                 t_start = t_prev = now
 
-            # kamera nie czeka na nas: jeśli nie nadążamy, uzupełniamy historię
-            # świateł powtórzonym pomiarem, żeby oś czasu (a więc Hz) została prawdziwa
+            # kamera nie czeka na nas: jeśli nie nadążamy, przesuwamy licznik klatek
+            # bez duplikowania płaskich próbek, aby oś czasu (a więc Hz) została prawdziwa
             if live:
                 gap = int((now - t_start) * fps) - pipeline.frame_idx
                 if gap >= 1:
                     pipeline.hold(min(gap, int(fps)))
 
-            # tryb nocny: niższy próg detekcji, gdy klatka jest ciemna (sprawdzane co 15 kl.)
+            # tryb nocny: niższy próg detekcji i CLAHE, gdy klatka jest ciemna (sprawdzane co 15 kl.)
             if night_mode_on and frame_no % 15 == 0:
                 gray = cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY)
-                night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
-                detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
+                is_night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
+                detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if is_night else base_conf
 
-            # 1) auta  2) boxy bez duchów i bez maski własnego auta  3) światła + decyzja
-            _, stats, _ = detector.process_frame(frame)
-            boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
-            vehicles = pipeline.process(frame, list(boxes.items()))
+            # 1) auta (z CLAHE w nocy)  2) filtrowanie maski własnego auta + tracking  3) światła na surowej klatce
+            det_frame = apply_night_clahe(frame) if (night_mode_on and is_night) else frame
+            raw_detections = detector.process_frame(det_frame)
+            boxes = filter_and_track_detections(raw_detections, iou_tracker, frame.shape)
+            vehicles = pipeline.process(frame, list(boxes.items()), timestamp=now)
             visible = [v for v in vehicles if v.last_seen == pipeline.frame_idx - 1]
             confirmed = [v for v in visible if v.state == "CONFIRMED"]
 
