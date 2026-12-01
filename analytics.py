@@ -2,12 +2,14 @@
 ALLOWED_CLASSES: dict[int, str] = {
     2: "Samochod",
     3: "Motocykl",
+    5: "Autobus/Karetka",
     7: "Ciezarowka",
 }
 
 ALLOWED_LABELS: dict[str, int] = {
     "car": 2,
     "motorcycle": 3,
+    "bus": 5,
     "truck": 7,
 }
 

@@ -25,16 +25,18 @@ class ClassStyle(TypedDict):
 TARGET_CLASSES: dict[int, ClassStyle] = {
     2: {"name": "Samochód (car)", "cv_label": "Samochod", "color": (0, 220, 0), "text_color": (0, 0, 0)},
     3: {"name": "Motocykl (motorcycle)", "cv_label": "Motocykl", "color": (255, 130, 0), "text_color": (255, 255, 255)},
+    5: {"name": "Autobus/Dostawczy (bus)", "cv_label": "Karetka/Bus", "color": (255, 0, 255), "text_color": (255, 255, 255)},
     7: {"name": "Ciężarówka (truck)", "cv_label": "Ciezarowka", "color": (0, 210, 255), "text_color": (0, 0, 0)},
 }
 
 
 class SimpleIoUTracker:
-    """Lekki tracker IoU dla lokalnego trybu OpenCV (bez DL Streamer)."""
+    """Stabilny tracker IoU z pamięcią i wygładzaniem ruchu."""
 
-    def __init__(self, iou_threshold: float = 0.35, max_missed: int = 12):
+    def __init__(self, iou_threshold: float = 0.20, max_missed: int = 15, alpha: float = 0.6):
         self.iou_threshold = iou_threshold
         self.max_missed = max_missed
+        self.alpha = alpha
         self.next_id = 1
         self.tracks: dict[int, dict] = {}
 
@@ -51,6 +53,7 @@ class SimpleIoUTracker:
 
     def update(self, detections: list[dict]) -> list[dict]:
         unmatched_tracks = set(self.tracks.keys())
+        updated_detections = []
 
         for det in detections:
             best_tid = None
@@ -64,21 +67,45 @@ class SimpleIoUTracker:
                     best_tid = tid
 
             if best_tid is not None:
-                self.tracks[best_tid] = {"bbox": det["bbox"], "class_id": det["class_id"], "missed": 0}
+                old_box = self.tracks[best_tid]["bbox"]
+                new_box = det["bbox"]
+                # Wygładzenie krawędzi
+                smoothed_box = (
+                    int(self.alpha * new_box[0] + (1 - self.alpha) * old_box[0]),
+                    int(self.alpha * new_box[1] + (1 - self.alpha) * old_box[1]),
+                    int(self.alpha * new_box[2] + (1 - self.alpha) * old_box[2]),
+                    int(self.alpha * new_box[3] + (1 - self.alpha) * old_box[3]),
+                )
+                self.tracks[best_tid]["bbox"] = smoothed_box
+                self.tracks[best_tid]["missed"] = 0
+                det["bbox"] = smoothed_box
                 det["track_id"] = best_tid
                 unmatched_tracks.remove(best_tid)
+                updated_detections.append(det)
             else:
                 tid = self.next_id
                 self.next_id += 1
                 self.tracks[tid] = {"bbox": det["bbox"], "class_id": det["class_id"], "missed": 0}
                 det["track_id"] = tid
+                updated_detections.append(det)
 
+        # Trzymamy obiekty chwilowo zagubione
         for tid in list(unmatched_tracks):
             self.tracks[tid]["missed"] += 1
-            if self.tracks[tid]["missed"] > self.max_missed:
+            if self.tracks[tid]["missed"] <= self.max_missed:
+                updated_detections.append(
+                    {
+                        "class_id": self.tracks[tid]["class_id"],
+                        "class_name": TARGET_CLASSES[self.tracks[tid]["class_id"]]["name"],
+                        "bbox": self.tracks[tid]["bbox"],
+                        "confidence": 0.5,
+                        "track_id": tid,
+                    }
+                )
+            else:
                 del self.tracks[tid]
 
-        return detections
+        return updated_detections
 
 
 def ensure_openvino_model() -> Path:
@@ -96,7 +123,7 @@ def ensure_openvino_model() -> Path:
 class VehicleDetector:
     """Kompiluje model OpenVINO raz przy starcie i przetwarza kolejne klatki wideo."""
 
-    def __init__(self, model_path: Path, device: str = "GPU", conf_threshold: float = 0.45, iou_threshold: float = 0.50):
+    def __init__(self, model_path: Path, device: str = "GPU", conf_threshold: float = 0.25, iou_threshold: float = 0.45):
         self.device = device
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
@@ -229,9 +256,6 @@ class VehicleDetector:
         tracked = self.tracker.update(raw_detections)
         stats = self.analytics.update(tracked)
 
-        # Rysowanie linii pomiarowej
-
-
         for det in stats["vehicles"]:
             x1, y1, x2, y2 = det["bbox"]
             cid = det["class_id"]
@@ -261,7 +285,7 @@ def main():
     parser = argparse.ArgumentParser(description="Wykrywanie pojazdów w wideo MP4 (OpenVINO).")
     parser.add_argument("source", type=str, help="Ścieżka do pliku .mp4 lub '0' dla kamery")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Opcjonalny zapis wideo .mp4")
-    parser.add_argument("-c", "--conf", type=float, default=0.45, help="Próg pewności (domyślnie: 0.45)")
+    parser.add_argument("-c", "--conf", type=float, default=0.25, help="Próg pewności (domyślnie: 0.25)")
     parser.add_argument("-d", "--device", type=str, default="GPU", help="Urządzenie: GPU, CPU, NPU, AUTO")
     parser.add_argument("--no-show", action="store_true", help="Nie wyświetlaj okna podglądu")
     args = parser.parse_args()
