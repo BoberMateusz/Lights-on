@@ -252,7 +252,7 @@ class VehicleDetector:
                 conf = float(score)
 
                 x1 = int(max(0, round((float(cx) - float(bw) / 2.0 - left) / scale)))
-                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - pad_y) / scale))) if 'pad_y' in locals() else int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
+                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
                 x2 = int(min(orig_w, round((float(cx) + float(bw) / 2.0 - left) / scale)))
                 y2 = int(min(orig_h, round((float(cy) + float(bh) / 2.0 - top) / scale)))
 

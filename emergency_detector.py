@@ -311,6 +311,31 @@ def draw_vehicle(frame, v, grid=None):
         cv2.putText(frame, f"{hz}Hz", (lx1, ly2 + 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
 
+def draw_hud(vis, device: str, fps_now: float, n_visible: int, emergency: bool) -> None:
+    """Rysuje górny pasek statusu (urządzenie, FPS, liczba pojazdów) oraz alert alarmowy."""
+    h = vis.shape[0]
+    cv2.rectangle(vis, (10, 10), (560, 44), (20, 20, 20), -1)
+    cv2.putText(
+        vis,
+        f"Device: {device} | FPS: {fps_now:.1f} | Pojazdy: {n_visible}",
+        (18, 33),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (0, 255, 180),
+        2,
+    )
+    if emergency:
+        cv2.rectangle(vis, (10, h - 50), (330, h - 10), (0, 0, 200), -1)
+        cv2.putText(
+            vis,
+            "POJAZD UPRZYWILEJOWANY",
+            (18, h - 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 255),
+            2,
+        )
+
 
 class IouTracker:
     """Prosty tracker: łączy boxy z kolejnych klatek po największym IoU.

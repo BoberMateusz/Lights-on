@@ -9,6 +9,7 @@ from pathlib import Path
 MODEL_NAME = "yolo26n.pt"                       # Model bazowy YOLO: yolo26n.pt, yolo26s.pt
 MODEL_DIR = Path("yolo26n_openvino_model")
 MODEL_XML = MODEL_DIR / "yolo26n.xml"
+DEFAULT_PIPELINE = "detect_video"                # Domyślny potok w trybie nieinteraktywnym: "detect_video" lub "dlstreamer"
 OPENVINO_DEVICE = "GPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
 INPUT_SIZE = (640, 640)                         # Rozdzielczość wejściowa dla sieci OpenVINO (np. 640x640 lub 1280x1280)
 
