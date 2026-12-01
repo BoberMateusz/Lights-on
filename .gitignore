@@ -5,3 +5,4 @@ __pycache__/
 *.pt
 *.onnx
 *.blob
+output_metadata.json
