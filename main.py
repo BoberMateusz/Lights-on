@@ -164,7 +164,7 @@ def run(args) -> None:
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
             # 1) auta  2) boxy bez duchów i bez maski własnego auta  3) światła + decyzja
-            _, stats, _ = detector.process_frame(frame)
+            _, stats = detector.process_frame(frame)
             boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
             vehicles = pipeline.process(frame, list(boxes.items()))
             visible = [v for v in vehicles if v.last_seen == pipeline.frame_idx - 1]

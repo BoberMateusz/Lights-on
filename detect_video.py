@@ -3,7 +3,6 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import TypedDict
 
 import cv2
 import numpy as np
@@ -11,57 +10,57 @@ import openvino as ov
 
 import config
 from analytics import TrafficAnalytics
+from emergency_detector import LightBlinkDetector
 from pipeline import EmergencyPipeline
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv"}
 
 
-class ClassStyle(TypedDict):
-    name: str
-    cv_label: str
-    color: tuple[int, int, int]
-    text_color: tuple[int, int, int]
+def suppress_nested_reflections(
+    boxes: list[tuple[int, int, int, int, float, int]],
+    containment_threshold: float = config.CONTAINMENT_THRESHOLD,
+) -> list[tuple[int, int, int, int, float, int]]:
+    """Usuwa ramki odbić (mniejsze ramki w większości zawarte wewnątrz większej ramki innego auta)."""
+    if len(boxes) <= 1:
+        return boxes
 
+    sorted_boxes = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    keep = []
 
-TARGET_CLASSES: dict[int, ClassStyle] = {
-    2: {"name": "Samochód (car)", "cv_label": "Samochod", "color": (0, 220, 0), "text_color": (0, 0, 0)},
-    3: {"name": "Motocykl (motorcycle)", "cv_label": "Motocykl", "color": (255, 130, 0), "text_color": (255, 255, 255)},
-    5: {"name": "Autobus/Dostawczy (bus)", "cv_label": "Karetka/Bus", "color": (255, 0, 255), "text_color": (255, 255, 255)},
-    7: {"name": "Ciężarówka (truck)", "cv_label": "Ciezarowka", "color": (0, 210, 255), "text_color": (0, 0, 0)},
-}
+    for box_a in sorted_boxes:
+        ax1, ay1, ax2, ay2, score_a, cid_a = box_a
+        area_a = (ax2 - ax1) * (ay2 - ay1)
+        should_keep = True
 
+        for box_b in keep:
+            bx1, by1, bx2, by2, _, _ = box_b
 
-def build_frame_json(frame_id: int, pipeline_vehicles: list) -> str:
-    """
-    Formatuje JSON:
-    - Obiekty lądują w 'vehicles' TYLKO wtedy, gdy są potwierdzonymi pojazdami uprzywilejowanymi.
-    - Gdy emergency_active to False, 'vehicles' zwraca pustą tablicę [].
-    """
-    # Filtrujemy tylko pojazdy w stanie CONFIRMED (naprawdę uprzywilejowane)
-    confirmed_vehicles = [v for v in pipeline_vehicles if v.state == "CONFIRMED"]
-    emergency_active = len(confirmed_vehicles) > 0
+            ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+            ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+            inter_w, inter_h = max(0, ix2 - ix1), max(0, iy2 - iy1)
+            inter_area = inter_w * inter_h
 
-    vehicles_output = []
+            if inter_area > 0 and area_a > 0:
+                containment_ratio = inter_area / float(area_a)
+                if containment_ratio >= containment_threshold:
+                    should_keep = False
+                    break
 
-    # Jeśli wykryto pojazd uprzywilejowany, formatujemy wpisy
-    if emergency_active:
-        for v in confirmed_vehicles:
-            vehicles_output.append({
-                "confidence": round(float(v.confidence), 4),
-                "box_2d": [int(x) for x in v.box]  # [x_min, y_min, x_max, y_max]
-            })
+        if should_keep:
+            keep.append(box_a)
 
-    output_data = {
-        "emergency_active": emergency_active,
-        "vehicles": vehicles_output
-    }
+    return keep
 
-    return json.dumps(output_data, indent=2)
 
 class SimpleIoUTracker:
-    """Stabilny tracker IoU z pamięcią i wygładzaniem ruchu."""
+    """Stabilny tracker IoU łączący obiekty w kategorię Vehicle z wygładzaniem pozycji."""
 
-    def __init__(self, iou_threshold: float = config.TRACKER_IOU_MIN, max_missed: int = config.TRACKER_MAX_MISSED, alpha: float = config.TRACKER_ALPHA):
+    def __init__(
+        self,
+        iou_threshold: float = config.TRACKER_IOU_MIN,
+        max_missed: int = config.TRACKER_MAX_MISSED,
+        alpha: float = config.TRACKER_ALPHA,
+    ):
         self.iou_threshold = iou_threshold
         self.max_missed = max_missed
         self.alpha = alpha
@@ -87,8 +86,6 @@ class SimpleIoUTracker:
             best_tid = None
             best_score = self.iou_threshold
             for tid in unmatched_tracks:
-                if self.tracks[tid]["class_id"] != det["class_id"]:
-                    continue
                 score = self._iou(self.tracks[tid]["bbox"], det["bbox"])
                 if score > best_score:
                     best_score = score
@@ -122,7 +119,7 @@ class SimpleIoUTracker:
                 updated_detections.append(
                     {
                         "class_id": self.tracks[tid]["class_id"],
-                        "class_name": TARGET_CLASSES[self.tracks[tid]["class_id"]]["name"],
+                        "class_name": "Vehicle",
                         "bbox": self.tracks[tid]["bbox"],
                         "confidence": config.TRACKER_GHOST_CONFIDENCE,
                         "track_id": tid,
@@ -138,7 +135,7 @@ def ensure_openvino_model() -> Path:
     if config.MODEL_XML.exists():
         return config.MODEL_XML
 
-    print("Pierwsze uruchamianie: pobieranie i konwersja modelu do formatu OpenVINO...")
+    print(f"Pierwsze uruchamianie: pobieranie i konwersja modelu {config.MODEL_NAME} do OpenVINO...")
     from ultralytics import YOLO
 
     model = YOLO(config.MODEL_NAME)
@@ -147,15 +144,22 @@ def ensure_openvino_model() -> Path:
 
 
 class VehicleDetector:
-    """Kompiluje model OpenVINO i detektuje obiekty na klatce."""
+    """Kompiluje model OpenVINO i przetwarza klatki z obsługą adaptacyjnego trybu nocnego."""
 
-    def __init__(self, model_path: Path, device: str = config.OPENVINO_DEVICE, conf_threshold: float = config.BASE_CONF_THRESHOLD, iou_threshold: float = config.IOU_NMS_THRESHOLD):
+    def __init__(
+        self,
+        model_path: Path,
+        device: str = config.OPENVINO_DEVICE,
+        conf_threshold: float = config.BASE_CONF_THRESHOLD,
+        iou_threshold: float = config.IOU_NMS_THRESHOLD,
+    ):
         self.device = device
         self.conf_threshold = conf_threshold
         self.iou_threshold = iou_threshold
         self.input_size = config.INPUT_SIZE
         self.tracker = SimpleIoUTracker()
         self.analytics = TrafficAnalytics()
+        self.current_active_conf = conf_threshold
 
         core = ov.Core()
         available = core.available_devices
@@ -174,8 +178,28 @@ class VehicleDetector:
         self._new_size: tuple[int, int] = config.INPUT_SIZE
         self._pad_offsets: tuple[int, int, int, int] = (0, 0, 0, 0)
 
+    def _enhance_night_frame(self, frame: np.ndarray) -> np.ndarray:
+        """Korekcja CLAHE w przestrzeni LAB poprawiająca widoczność konturów w nocy."""
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        cl = clahe.apply(l)
+        enhanced_lab = cv2.merge((cl, a, b))
+        return cv2.cvtColor(enhanced_lab, cv2.COLOR_LAB2BGR)
+
     def _preprocess(self, frame: np.ndarray) -> np.ndarray:
         orig_h, orig_w = frame.shape[:2]
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        mean_brightness = np.mean(gray)
+
+        if mean_brightness < config.NIGHT_BRIGHTNESS_LIMIT:
+            working_frame = self._enhance_night_frame(frame)
+            self.current_active_conf = config.NIGHT_CONF_THRESHOLD
+        else:
+            working_frame = frame
+            self.current_active_conf = self.conf_threshold
+
         if self._cached_shape != (orig_h, orig_w):
             target_h, target_w = self.input_size
             scale = min(target_h / orig_h, target_w / orig_w)
@@ -191,14 +215,14 @@ class VehicleDetector:
             self._pad_offsets = (top, bottom, left, right)
 
         top, bottom, left, right = self._pad_offsets
-        resized = cv2.resize(frame, self._new_size, interpolation=cv2.INTER_LINEAR)
+        resized = cv2.resize(working_frame, self._new_size, interpolation=cv2.INTER_LINEAR)
         padded = cv2.copyMakeBorder(
             resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114)
         )
         rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
         return np.expand_dims(rgb.transpose(2, 0, 1), axis=0).astype(np.float32) / 255.0
 
-    def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, dict, list[tuple[int, tuple[int, int, int, int]]]]:
+    def process_frame(self, frame: np.ndarray) -> tuple[np.ndarray, dict]:
         orig_h, orig_w = frame.shape[:2]
         input_tensor = self._preprocess(frame)
         top, _, left, _ = self._pad_offsets
@@ -217,7 +241,7 @@ class VehicleDetector:
                 x1_pad, y1_pad, x2_pad, y2_pad, score, cid_float = row[:6]
                 cid = int(round(float(cid_float)))
                 conf = float(score)
-                if cid not in config.TARGET_CLASSES or conf < self.conf_threshold:
+                if cid not in config.TARGET_CLASSES or conf < self.current_active_conf:
                     continue
 
                 x1 = int(max(0, round((float(x1_pad) - left) / scale)))
@@ -237,7 +261,7 @@ class VehicleDetector:
             best_col_idx = np.argmax(target_scores, axis=1)
             best_scores = target_scores[np.arange(len(preds)), best_col_idx]
 
-            mask = best_scores >= self.conf_threshold
+            mask = best_scores >= self.current_active_conf
             filtered_preds = preds[mask]
             filtered_scores = best_scores[mask]
             filtered_cols = best_col_idx[mask]
@@ -252,7 +276,7 @@ class VehicleDetector:
                 conf = float(score)
 
                 x1 = int(max(0, round((float(cx) - float(bw) / 2.0 - left) / scale)))
-                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - pad_y) / scale))) if 'pad_y' in locals() else int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
+                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
                 x2 = int(min(orig_w, round((float(cx) + float(bw) / 2.0 - left) / scale)))
                 y2 = int(min(orig_h, round((float(cy) + float(bh) / 2.0 - top) / scale)))
 
@@ -263,17 +287,19 @@ class VehicleDetector:
 
             if raw_candidates:
                 indices = cv2.dnn.NMSBoxes(
-                    boxes_xywh, confidences, self.conf_threshold, self.iou_threshold
+                    boxes_xywh, confidences, self.current_active_conf, self.iou_threshold
                 )
                 for idx in np.asarray(indices).reshape(-1).tolist():
                     candidates.append(raw_candidates[int(idx)])
+
+        candidates = suppress_nested_reflections(candidates)
 
         raw_detections: list[dict] = []
         for x1, y1, x2, y2, conf, cid in candidates:
             raw_detections.append(
                 {
                     "class_id": cid,
-                    "class_name": TARGET_CLASSES[cid]["name"],
+                    "class_name": "Vehicle",
                     "bbox": (x1, y1, x2, y2),
                     "confidence": conf,
                 }
@@ -282,15 +308,37 @@ class VehicleDetector:
         tracked = self.tracker.update(raw_detections)
         stats = self.analytics.update(tracked)
 
-        pipeline_detections = [(det["track_id"], det["bbox"]) for det in stats["vehicles"]]
-        return frame, stats, pipeline_detections
+        return frame, stats
+
+
+def build_minimal_json(frame_id: int, pipeline) -> dict:
+    """Generuje zwięzłą strukturę JSON zawierającą WYŁĄCZNIE pojazdy uprzywilejowane."""
+    emergency_vehicles = []
+    global_emergency_active = False
+
+    for v in pipeline.vehicles.values():
+        if v.last_seen == pipeline.frame_idx - 1 and v.state == "CONFIRMED":
+            global_emergency_active = True
+            emergency_vehicles.append(
+                {
+                    "track_id": int(v.track_id),
+                    "confidence": round(float(v.confidence), 4),
+                    "bbox": [int(x) for x in v.box],
+                }
+            )
+
+    return {
+        "frame_id": int(frame_id),
+        "emergency_active": bool(global_emergency_active),
+        "vehicles": emergency_vehicles,
+    }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Wykrywanie pojazdów i sygnałów uprzywilejowanych w wideo.")
-    parser.add_argument("source", type=str, help="Ścieżka do pliku .mp4 lub '0' dla kamery")
+    parser = argparse.ArgumentParser(description="Detekcja pojazdów uprzywilejowanych z obsługą sygnałów US/EU.")
+    parser.add_argument("source", type=str, help="Ścieżka do pliku wideo lub '0' dla kamery")
     parser.add_argument("-o", "--output", type=Path, default=None, help="Opcjonalny zapis wideo .mp4")
-    parser.add_argument("-c", "--conf", type=float, default=config.BASE_CONF_THRESHOLD, help="Próg pewności detekcji")
+    parser.add_argument("-c", "--conf", type=float, default=config.BASE_CONF_THRESHOLD, help="Próg pewności")
     parser.add_argument("-d", "--device", type=str, default=config.OPENVINO_DEVICE, help="Urządzenie: GPU, CPU, NPU, AUTO")
     parser.add_argument("--no-show", action="store_true", help="Nie wyświetlaj okna podglądu")
     args = parser.parse_args()
@@ -313,26 +361,8 @@ def main():
     model_path = ensure_openvino_model()
     detector = VehicleDetector(model_path=model_path, device=args.device, conf_threshold=args.conf)
 
-    # Inicjalizacja EmergencyPipeline z analizatorem stroboskopu (jeśli jest dostępny)
-    try:
-        from emergency_detector import LightBlinkDetector
-        analyzer = LightBlinkDetector(fps=fps, window_seconds=config.WINDOW_SECONDS, grid=config.GRID_SIZE)
-    except ImportError:
-        analyzer = None
-
-    pipeline = None
-    if analyzer is not None:
-        pipeline = EmergencyPipeline(
-            analyzer=analyzer,
-            fps=fps,
-            decay=config.DECAY_RATE,
-            l_min=config.EVIDENCE_MIN,
-            l_max=config.EVIDENCE_MAX,
-            on_thr=config.CONFIRMED_ON_THRESHOLD,
-            off_thr=config.CONFIRMED_OFF_THRESHOLD,
-            assess_every=config.ASSESS_EVERY_N_FRAMES,
-            prior=config.PRIOR_EMERGENCY_PROB,
-        )
+    det = LightBlinkDetector(fps=fps, grid=config.GRID_SIZE)
+    pipeline = EmergencyPipeline(det, fps=fps)
 
     writer: cv2.VideoWriter | None = None
     if args.output:
@@ -351,52 +381,34 @@ def main():
             if not ret:
                 break
 
-            annotated, stats, pipeline_detections = detector.process_frame(frame)
+            frame_idx += 1
+            annotated, stats = detector.process_frame(frame)
 
-            processed_vehicles = []
-            if pipeline is not None:
-                processed_vehicles = pipeline.process(frame, pipeline_detections)
+            detections = [(v["track_id"], v["bbox"]) for v in stats["vehicles"]]
+            pipeline.process(frame, detections)
 
-            # --- GENEROWANIE JSON ---
-            if config.ENABLE_JSON_OUTPUT:
-                json_str = build_frame_json(frame_idx, processed_vehicles)
-                print(json_str)
-
-                if config.SAVE_JSON_TO_FILE:
-                    mode = "w" if frame_idx == 0 else "a"
-                    with open(config.OUTPUT_JSON_PATH, mode, encoding="utf-8") as f:
-                        f.write(json_str + "\n")
-
-            # --- RYSOWANIE RAMKI ORAZ HUD ---
-            for v in processed_vehicles:
-                x1, y1, x2, y2 = v.box
-                is_emergency = v.state == "CONFIRMED"
-                color = (0, 0, 255) if is_emergency else (0, 220, 0)
-                label = f"#{v.track_id} {'EMERGENCY' if is_emergency else 'Vehicle'}: {v.confidence:.0%}"
-
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-                cv2.rectangle(annotated, (x1, max(0, y1 - th - 6)), (x1 + tw + 6, y1), color, -1)
-                cv2.putText(annotated, label, (x1 + 3, max(th + 2, y1 - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+            json_payload = build_minimal_json(frame_idx, pipeline)
+            print(json.dumps(json_payload))
 
             now = time.perf_counter()
             inst_fps = 1.0 / max(1e-6, now - prev_time)
             smooth_fps = inst_fps if smooth_fps == 0.0 else (0.9 * smooth_fps + 0.1 * inst_fps)
             prev_time = now
 
-            hud = f"Device: {detector.device} | FPS: {smooth_fps:.1f} | Pojazdy: {stats['active_count']}"
-            cv2.rectangle(annotated, (10, 10), (550, 44), (20, 20, 20), -1)
-            cv2.putText(annotated, hud, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 180), 2)
+            hud = (
+                f"Device: {detector.device} | FPS: {smooth_fps:.1f} | "
+                f"Uprzywilejowane: {len(pipeline.confirmed())}"
+            )
+            cv2.rectangle(annotated, (10, 10), (500, 44), (20, 20, 20), -1)
+            cv2.putText(annotated, hud, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 180), 2)
 
             if writer is not None:
                 writer.write(annotated)
 
             if not args.no_show:
-                cv2.imshow("Detekcja pojazdow (OpenVINO)", annotated)
+                cv2.imshow("Detekcja pojazdów (OpenVINO)", annotated)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
-
-            frame_idx += 1
     finally:
         cap.release()
         if writer is not None:
