@@ -133,7 +133,7 @@ def ensure_openvino_model() -> Path:
     from ultralytics import YOLO
 
     model = YOLO(config.MODEL_NAME)
-    model.export(format="openvino", imgsz=config.INPUT_SIZE[0], half=True)
+    model.export(format="openvino", imgsz=list(config.INPUT_SIZE), half=True)
     return config.MODEL_XML
 
 

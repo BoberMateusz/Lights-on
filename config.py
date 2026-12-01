@@ -7,7 +7,7 @@ MODEL_NAME = "yolo26m.pt"                       # Model bazowy YOLO: wersja Medi
 MODEL_DIR = Path("yolo26m_openvino_model")       # Katalog z przekonwertowanym modelem OpenVINO dla wersji M
 MODEL_XML = MODEL_DIR / "yolo26m.xml"            # Plik wag OpenVINO XML dla Medium
 OPENVINO_DEVICE = "GPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
-INPUT_SIZE = (640, 640)                          # Rozdzielczość wejściowa dla sieci OpenVINO
+INPUT_SIZE = (736, 1280)                         # (height, width) of the network input; larger = better for distant cars. Delete the old *_openvino_model folder after changing!
 
 # Klucze COCO mapowane do jednolitej kategorii 'Vehicle'
 # 2: car, 3: motorcycle, 5: bus (dostawcze/karetki), 7: truck
@@ -17,7 +17,7 @@ TARGET_CLASSES = {2, 3, 5, 7}
 # 2. CONFIDENCE & DETECTION THRESHOLDS
 # =========================================================================
 BASE_CONF_THRESHOLD = 0.45                       # Domyślny próg pewności detekcji
-NIGHT_CONF_THRESHOLD = 0.12                      # Obniżony próg pewności w nocy
+NIGHT_CONF_THRESHOLD = 0.20                      # Obniżony próg pewności w nocy
 NIGHT_BRIGHTNESS_LIMIT = 75.0                    # Średnia jasność klatki (0-255) aktywująca tryb nocny
 IOU_NMS_THRESHOLD = 0.45                         # Próg IoU dla NMS
 CONTAINMENT_THRESHOLD = 0.70                     # Próg usuwania odbić
@@ -33,13 +33,13 @@ TRACKER_GHOST_CONFIDENCE = 0.50
 # =========================================================================
 # 4. LIGHT & STROBE ANALYSIS (LightBlinkDetector)
 # =========================================================================
-WINDOW_SECONDS = 1.2                             # Nieco krótsze okno = szybsza reakcja
+WINDOW_SECONDS = 1.5                             # Nieco krótsze okno = szybsza reakcja
 GRID_SIZE = (4, 6)                               # Lżejsza siatka (mniej obliczeń, szybciej)
 TOP_MARGIN = 0.15                                # Margines nad autem
 ROOF_ONLY_ANALYSIS = True                        # ANALIZUJEMY TYLKO GÓRNĄ CZĘŚĆ AUTA (odcina stop/hamulec na dole!)
-ROOF_HEIGHT_RATIO = 0.45                         # Górne 45% wysokości auta to strefa kogutów/belek
+ROOF_HEIGHT_RATIO = 0.38                         # Górne 45% wysokości auta to strefa kogutów/belek
 
-MIN_BOX_WIDTH_PX = 32                            # Pomijamy mikroskopijne auta z daleka
+MIN_BOX_WIDTH_PX = 14                            # Pomijamy mikroskopijne auta z daleka
 MIN_DEPTH = 0.55                                 # WYMAGANA GŁĘBOKOŚĆ MIGANIA: światło stopu świeci ciągle (~0.1), kogut musi przygasać!
 MIN_AMPLITUDE = 0.04                             # Wyższy próg amplitudy odrzuca drgania i słabe odblaski
 
@@ -60,15 +60,34 @@ WHITE_STROBE_S_MAX = 55                          # Maksymalne nasycenie dla bia�
 WHITE_STROBE_V_MIN = 215                         # Minimalna jasność dla białego stroboskopu
 HALO_CHROMA_MIN = 14                             # Minimalna różnica Cr/Cb od neutralnego 128 w aureoli
 
-# Progi oceny prawdopodobieństwa (Probability / Confidence Level)
+# Probability levels (Probability / Confidence Level)
 P_COUNTERPHASE = 0.92                            # Przeciwfaza: Czerwony/Niebieski, Niebieski/Niebieski, Czerwony/Biały, Niebieski/Biały
 P_BLUE_MULTI = 0.84                              # Niebieski błyskający w kilku komórkach siatki
-P_RED_ROOF_MULTI = 0.80                          # Czerwony (lub czerwono-biały) migający na górze auta (wzorzec USA!)
+P_RED_ROOF_MULTI = 0.62                          # Czerwony (lub czerwono-biały) migający na górze auta (wzorzec USA!)
 P_SINGLE_BLUE = 0.65                             # Miga 1 wyraźna niebieska komórka (np. z daleka)
-P_RED_ONLY = 0.72                                # Miga czerwony w górnej strefie auta (belka/podszybie USA)
+P_RED_ONLY = 0.58                                # Miga czerwony w górnej strefie auta (belka/podszybie USA)
 P_RED_LOWER = 0.50                               # Czerwony tylko na dole auta (kierunkowskaz / awaryjne -> brak dowodu)
 P_WHITE_STROBE = 0.76                            # Wyraźny biały stroboskop (np. wig-wag w USA)
-P_NO_BLINK = 0.47                                # Brak rozpoznanego wzorca migania
+P_NO_BLINK = 0.40                                # Brak rozpoznanego wzorca migania
+
+
+# --- New blink-test parameters (all of them are now really passed to LightBlinkDetector) ---
+MIN_HZ = 2.0                                     # Below this = hazard lights / turn signals (about 1-1.7 Hz in the EU)
+MAX_HZ = 12.0
+MIN_CYCLES = 3                                   # Minimum number of rising edges in the window
+MIN_DUTY = 0.10                                  # Fraction of time the lamp is ON: below = noise spikes
+MAX_DUTY = 0.90                                  # above = steady light (brake light)
+SPECTRAL_SHARE = 0.50                            # Share of band power the FFT peak must hold (noise rejection)
+COUNTERPHASE_CORR = -0.35                        # Correlation of red vs blue signals regarded as counter-phase
+MIN_LAMP_OBS = 3                                 # Minimum number of frames in which the lamp blob must be seen
+UPSCALE_MIN_W = 96                               # Crops narrower than this (px) are upscaled (distant vehicles)
+SMALL_BOX_W = 70                                 # Boxes narrower than this get the relaxed single-lamp rule
+P_BLUE_SMALL = 0.78                              # Single blinking blue cell on a distant vehicle
+
+# --- Runtime ---
+CONFIRM_MIN_SECONDS = 0.8                        # Continuous valid blinking required before CONFIRMED
+YOLO_EVERY_N_FRAMES = 1                          # 1 = detect on every frame (GPU has the headroom)
+TRACK_MAX_MISSING_FRAMES = 8                     # Keep the track ID alive across YOLO dropouts
 
 # =========================================================================
 # 5. PIPELINE HYSTERESIS & EVIDENCE (EmergencyPipeline)

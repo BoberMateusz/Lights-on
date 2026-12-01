@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import cv2
+import numpy as np
 import openvino as ov
 
 import config
@@ -47,6 +48,15 @@ def build_analyzer(fps: float, grid) -> LightBlinkDetector:
         s_min_blue=config.BLUE_S_MIN, v_min_blue=config.BLUE_V_MIN,
         tophat=config.TOPHAT_THRESHOLD,
         tophat_k=config.TOPHAT_KERNEL_RATIO,
+        # These were defined in config.py but never passed before:
+        min_amp=config.MIN_AMPLITUDE, min_depth=config.MIN_DEPTH,
+        min_hz=config.MIN_HZ, max_hz=config.MAX_HZ, min_cycles=config.MIN_CYCLES,
+        min_duty=config.MIN_DUTY, max_duty=config.MAX_DUTY,
+        spectral_share=config.SPECTRAL_SHARE, counterphase_corr=config.COUNTERPHASE_CORR,
+        min_lamp_obs=config.MIN_LAMP_OBS,
+        roof_ratio=config.ROOF_HEIGHT_RATIO,
+        upscale_min_w=config.UPSCALE_MIN_W, small_box_w=config.SMALL_BOX_W,
+        p_blue_small=config.P_BLUE_SMALL, p_no_blink=config.P_NO_BLINK,
         p_red_only=config.P_RED_ONLY,
         p_red_roof_multi=config.P_RED_ROOF_MULTI,
         p_red_lower=config.P_RED_LOWER,
@@ -65,6 +75,7 @@ def build_pipeline(analyzer, fps: float) -> EmergencyPipeline:
         on_thr=config.CONFIRMED_ON_THRESHOLD, off_thr=config.CONFIRMED_OFF_THRESHOLD,
         assess_every=config.ASSESS_EVERY_N_FRAMES,
         prior=config.PRIOR_EMERGENCY_PROB,
+        confirm_min_s=config.CONFIRM_MIN_SECONDS,
     )
 
 
@@ -101,7 +112,7 @@ def run(args) -> None:
     detector = build_detector(args)
     analyzer = build_analyzer(fps, grid)
     pipeline = build_pipeline(analyzer, fps)
-    iou_tracker = IouTracker(max_missing=0, smooth=0.3)
+    iou_tracker = IouTracker(iou_min=0.2, max_missing=config.TRACK_MAX_MISSING_FRAMES, smooth=0.3)
 
     writer = None
     if args.output:
@@ -143,7 +154,7 @@ def run(args) -> None:
                 night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
-            run_yolo = (frame_no % 2 == 0)
+            run_yolo = (frame_no % config.YOLO_EVERY_N_FRAMES == 0)
             if run_yolo:
                 _, stats, _ = detector.process_frame(frame)
                 last_stats = stats

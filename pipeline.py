@@ -1,5 +1,5 @@
 """
-Stan aut i decyzja "pojazd uprzywilejowany" (Wersja Ultra-Precyzyjna / High-Precision).
+Stan aut i decyzja "pojazd uprzywilejowany" (Wysoka czułość dla USA / EU).
 """
 import math
 from collections import deque
@@ -46,7 +46,7 @@ class Vehicle:
     @property
     def confidence_level(self):
         c = self.confidence
-        return "wysoka" if c >= 0.85 else "srednia" if c >= 0.6 else "niska" if c >= 0.3 else "brak"
+        return "wysoka" if c >= 0.8 else "srednia" if c >= 0.5 else "niska" if c >= 0.2 else "brak"
 
 
 class RingBuffer:
@@ -80,14 +80,8 @@ def _inside(pt, b):
 
 
 class EmergencyPipeline:
-    def __init__(self, analyzer, fps=30.0, decay=0.90, l_min=-4.0, l_max=6.0,
-                 on_thr=3.2, off_thr=1.2, max_missing_s=0.2, assess_every=3, prior=0.01):
-        """
-        Ustawienia precyzyjne (Zero False Positives):
-        - decay = 0.90 (szybkie wygaszanie dowodów przy braku sygnału)
-        - on_thr = 3.2 (bardzo wysoki próg wejścia w CONFIRMED – brak przypadkowych alarmów)
-        - max_missing_s = 0.2 (natychmiastowe porzucanie tracka przy zgubieniu klatki)
-        """
+    def __init__(self, analyzer, fps=30.0, decay=0.97, l_min=-3.0, l_max=6.0,
+                 on_thr=1.8, off_thr=0.7, max_missing_s=0.4, assess_every=2, prior=0.05, confirm_min_s=0.8):
         self.an = analyzer
         self.decay, self.l_min, self.l_max = decay, l_min, l_max
         self.on_thr, self.off_thr = on_thr, off_thr
@@ -97,13 +91,14 @@ class EmergencyPipeline:
         self.vehicles = {}
         self.frame_idx = 0
         self.fps = fps
+        # Number of consecutive valid ASSESSMENTS (not frames) needed before CONFIRMED
+        self.min_required = max(3, math.ceil(confirm_min_s * fps / assess_every))
 
     def process(self, frame, detections):
         active_ids = {tid for tid, _ in detections}
 
-        # Bezwzględne i natychmiastowe usuwanie aut niedetektowanych w bieżącej klatce
         for tid in list(self.vehicles.keys()):
-            if tid not in active_ids:
+            if tid not in active_ids and (self.frame_idx - self.vehicles[tid].last_seen > self.max_missing):
                 del self.vehicles[tid]
 
         scored = []
@@ -135,9 +130,9 @@ class EmergencyPipeline:
 
             if not v.lamps:
                 if p != 0.5:
-                    item[1] = 0.47
+                    item[1] = self.an.p_no_blink
                 v.blink_cells = []
-                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 3) # surowa kara za brak lampy
+                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
                 continue
 
             keep = [
@@ -153,27 +148,27 @@ class EmergencyPipeline:
             ]
 
             if not keep:
-                item[1] = 0.47
+                item[1] = self.an.p_no_blink
                 v.blink_cells = []
-                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 3)
+                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
             else:
-                if p >= 0.75:  # Wysoki próg pewności pojedynczej klatki
+                if p >= 0.60:
                     v.consecutive_valid_frames += 1
                 else:
-                    v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 2)
+                    v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
 
             v.lamps = keep
 
         k = self.assess_every
-        # Wymóg długiej, nieprzerwanej ciągłości: ok. 0.8 sekundy (np. 24 klatki) pewnego migania
-        min_required_frames = int(self.fps * 0.8)
+        min_required_frames = self.min_required
 
         for v, p in scored:
             v.last_p = p
 
+            # Until the streak is long enough, only negative evidence may accumulate
             effective_p = p
             if v.consecutive_valid_frames < min_required_frames:
-                effective_p = 0.45  # mocne zneutralizowanie braku pełnego czasu
+                effective_p = min(p, 0.5)
 
             v.evidence = float(np.clip(
                 v.evidence * self.decay ** k + logit(effective_p),
@@ -183,7 +178,7 @@ class EmergencyPipeline:
 
             if v.state == "UNKNOWN" and v.evidence > self.on_thr and v.consecutive_valid_frames >= min_required_frames:
                 v.state = "CONFIRMED"
-            elif v.state == "CONFIRMED" and (v.evidence < self.off_thr or v.consecutive_valid_frames < min_required_frames / 2):
+            elif v.state == "CONFIRMED" and (v.evidence < self.off_thr or v.consecutive_valid_frames < 2):
                 v.state = "UNKNOWN"
 
         for tid in [t for t, v in self.vehicles.items()
