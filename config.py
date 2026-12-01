@@ -73,7 +73,7 @@ P_NO_BLINK = 0.47                                # Brak rozpoznanego wzorca miga
 # =========================================================================
 # 5. PIPELINE HYSTERESIS & EVIDENCE (EmergencyPipeline)
 # =========================================================================
-DECAY_RATE = 0.93                                # Szybciej gasną dowody, jeśli sygnał zaniknie
+DECAY_RATE = 0.93                               # Szybciej gasną dowody, jeśli sygnał zaniknie
 EVIDENCE_MIN = -3.0                              # Dolny limit skumulowanych dowodów
 EVIDENCE_MAX = 6.0                               # Górny limit skumulowanych dowodów
 CONFIRMED_ON_THRESHOLD = 5.2                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)

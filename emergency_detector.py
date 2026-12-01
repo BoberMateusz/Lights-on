@@ -231,10 +231,18 @@ class LightBlinkDetector:
         best = {"r": None, "b": None, "w": None}
         sigs_by_color = {"r": [], "b": [], "w": []}
 
+        # --- KLUCZOWA ZMIANA: ANALIZUJEMY TYLKO GÓRNĄ CZĘŚĆ AUTA (DACH / KOGUTY) ---
+        # Ignorujemy wszystko poniżej 40% wysokości wykrytego pojazdu (odcinamy dół i światła stopu)
+        roof_max_row = max(1, int(round(0.40 * rows)))
+
         for key, S in channels:
             N = self._neighborhood(S)
             amps = np.ptp(S, axis=0)
             for i, j in zip(*np.where(amps >= self.min_amp)):
+                # ODZUCAMY WSZYSTKO CO NIE JEST NA DACHU
+                if i > roof_max_row:
+                    continue
+
                 hz = self._blink_hz(S[:, i, j])
                 if (self.min_hz <= hz <= self.max_hz and
                         self.min_hz <= self._blink_hz(N[:, i, j]) <= self.max_hz):
@@ -246,7 +254,7 @@ class LightBlinkDetector:
         if not blink_cells:
             return 0.47, [], []
 
-        # --- FILTR 1: Wymóg faktycznego pulsowania (odrzuca stałe światło / hamowanie) ---
+        # Dodatkowa weryfikacja głębokości pulsowania na dachu
         valid_flashing_cells = 0
         for i, j, key, hz in blink_cells:
             if key == 'r':
@@ -264,27 +272,11 @@ class LightBlinkDetector:
         if valid_flashing_cells == 0:
             return 0.47, [], []
 
-        # --- FILTR 2: BEZWZGLĘDNY FILTR ANTY-FAŁSZOWY (Anty-stop / Tył pojazdu) ---
-        # W Europie pojazdy uprzywilejowane mają niebieskie sygnały lub stroboskopy.
-        # Jeśli widzimy TYLKO czerwone światła z góry (bez niebieskiego 'b' i bez białego stroboskopu 'w'),
-        # a auto jedzie przed nami (pokazuje tył), to są to zwykłe światła stopu / pozycyjne!
-        roof_limit = max(1, int(round(0.55 * rows)))
         blue_cells = sigs_by_color["b"]
         red_cells = sigs_by_color["r"]
         white_cells = sigs_by_color["w"]
 
-        red_roof_cells = [(i, j, s) for i, j, s in red_cells if i < roof_limit]
-        white_roof_cells = [(i, j, s) for i, j, s in white_cells if i < roof_limit]
-
-        has_blue = len(blue_cells) > 0
-        has_white = len(white_roof_cells) > 0
-        has_red_roof = len(red_roof_cells) > 0
-
-        if not has_blue and not has_white and has_red_roof:
-            # Same czerwone światła z tyłu auta w EU = fałszywy alarm (hamulec)
-            return 0.47, [], []
-        # -----------------------------------------------------------------------
-
+        # Sprawdzamy korelację i sygnały wyłącznie w górnej strefie
         min_corr = 0.0
         color_pairs = [("r", "b"), ("r", "w"), ("b", "w")]
         for c1, c2 in color_pairs:
@@ -306,13 +298,13 @@ class LightBlinkDetector:
             p = self.p_counterphase
         elif len(blue_cells) >= 2:
             p = self.p_blue_multi
-        elif len(red_roof_cells) >= 2 or (len(red_roof_cells) >= 1 and len(white_roof_cells) >= 1):
+        elif len(red_cells) >= 2 or (len(red_cells) >= 1 and len(white_cells) >= 1):
             p = self.p_red_roof_multi
         elif len(blue_cells) == 1:
             p = self.p_single
-        elif len(red_roof_cells) == 1:
+        elif len(red_cells) == 1:
             p = self.p_red_only
-        elif len(white_roof_cells) >= 1:
+        elif len(white_cells) >= 1:
             p = self.p_white_strobe
         else:
             p = self.p_red_lower
