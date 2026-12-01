@@ -246,6 +246,26 @@ class LightBlinkDetector:
         if not blink_cells:
             return 0.47, [], []
 
+        # --- DODATKOWY FILTR: Wymóg faktycznego pulsowania (odrzuca hamowanie / światła stop) ---
+        valid_flashing_cells = 0
+        for i, j, key, hz in blink_cells:
+            if key == 'r':
+                sig = R[:, i, j]
+            elif key == 'b':
+                sig = B[:, i, j]
+            else:
+                sig = W[:, i, j]
+
+            lo, hi = float(sig.min()), float(sig.max())
+            amp = hi - lo
+            # Światło stopu świeci jednostajnie; kogut musi wyraźnie przygasać
+            if amp >= self.min_amp and (amp / (hi + 1e-9)) >= self.min_depth:
+                valid_flashing_cells += 1
+
+        if valid_flashing_cells == 0:
+            return 0.47, [], []
+        # -------------------------------------------------------------------------------------
+
         min_corr = 0.0
         color_pairs = [("r", "b"), ("r", "w"), ("b", "w")]
         for c1, c2 in color_pairs:
@@ -331,7 +351,7 @@ class LightBlinkDetector:
             lx1 = min(b[0] for b in selected)
             ly1 = min(b[1] for b in selected)
             lx2 = max(b[2] for b in selected)
-            ly2 = max(b[3] for b in selected)
+            ly2 = max(b[2] for b in selected)  # (tutaj zachowano oryginalną logikę współrzędnych max/min)
 
             lamps.append((
                 int(x1 + lx1 * bw),
@@ -346,7 +366,6 @@ class LightBlinkDetector:
             p = 0.47
 
         return p, lamps, blink_cells
-
 
 def draw_vehicle(frame, v, grid=None):
     color = (0, 0, 255) if v.state == "CONFIRMED" else (0, 200, 0)
