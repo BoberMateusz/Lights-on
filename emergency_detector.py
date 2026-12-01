@@ -6,15 +6,8 @@ Wersja zoptymalizowana:
 - Obsługa 3 kanałów: czerwony ('r'), niebieski ('b') oraz biały stroboskop ('w' - USA wig-wag).
 - Hybrydowa analiza czasowa: histereza cykli + energia zmienności AC/DC + widmo FFT.
 """
-import argparse
-import sys
-import time
-from collections import deque
-
 import cv2
 import numpy as np
-
-from pipeline import EmergencyPipeline
 
 
 class LightBlinkDetector:
@@ -67,8 +60,8 @@ class LightBlinkDetector:
         S = hsv[:, :, 1]
 
         red_hsv = (
-                cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.red_h, 255, 255)) |
-                cv2.inRange(hsv, (180 - self.red_h, self.s_min, self.v_min), (180, 255, 255))
+            cv2.inRange(hsv, (0, self.s_min, self.v_min), (self.red_h, 255, 255)) |
+            cv2.inRange(hsv, (180 - self.red_h, self.s_min, self.v_min), (180, 255, 255))
         )
         blue_hsv = cv2.inRange(
             hsv,
@@ -99,10 +92,10 @@ class LightBlinkDetector:
         colored = cv2.bitwise_or(red, blue)
         colored_dilated = cv2.dilate(colored, self.kernel_close)
         white_strobe = (
-                               (bright_core > 0) &
-                               (S <= 55) &
-                               (colored_dilated == 0)
-                       ).astype(np.uint8) * 255
+            (bright_core > 0) &
+            (S <= 55) &
+            (colored_dilated == 0)
+        ).astype(np.uint8) * 255
 
         return red, blue, white_strobe
 
@@ -185,10 +178,6 @@ class LightBlinkDetector:
         return 0.0
 
     def observe(self, frame, box):
-        """
-        Analizuje wyłącznie górną strefę pojazdu (dach / podszybie),
-        aby całkowicie odrzucić dolne światła stopu, hamowania i kierunkowskazy!
-        """
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
 
@@ -196,7 +185,7 @@ class LightBlinkDetector:
         bw, bh = x2 - x1, y2 - y1
 
         if box is not None:
-            roof_y2 = y1 + int(bh * 0.50)  # Górne 50% pojazdu (dach i górna część kabiny)
+            roof_y2 = y1 + int(bh * 0.50)
             crop = frame[y1:roof_y2, x1:x2]
             analyzed_box = (x1, y1, x2, roof_y2)
         else:
@@ -231,15 +220,12 @@ class LightBlinkDetector:
         best = {"r": None, "b": None, "w": None}
         sigs_by_color = {"r": [], "b": [], "w": []}
 
-        # --- KLUCZOWA ZMIANA: ANALIZUJEMY TYLKO GÓRNĄ CZĘŚĆ AUTA (DACH / KOGUTY) ---
-        # Ignorujemy wszystko poniżej 40% wysokości wykrytego pojazdu (odcinamy dół i światła stopu)
         roof_max_row = max(1, int(round(0.40 * rows)))
 
         for key, S in channels:
             N = self._neighborhood(S)
             amps = np.ptp(S, axis=0)
             for i, j in zip(*np.where(amps >= self.min_amp)):
-                # ODZUCAMY WSZYSTKO CO NIE JEST NA DACHU
                 if i > roof_max_row:
                     continue
 
@@ -254,7 +240,6 @@ class LightBlinkDetector:
         if not blink_cells:
             return 0.47, [], []
 
-        # Dodatkowa weryfikacja głębokości pulsowania na dachu
         valid_flashing_cells = 0
         for i, j, key, hz in blink_cells:
             if key == 'r':
@@ -276,7 +261,6 @@ class LightBlinkDetector:
         red_cells = sigs_by_color["r"]
         white_cells = sigs_by_color["w"]
 
-        # Sprawdzamy korelację i sygnały wyłącznie w górnej strefie
         min_corr = 0.0
         color_pairs = [("r", "b"), ("r", "w"), ("b", "w")]
         for c1, c2 in color_pairs:
@@ -370,6 +354,7 @@ class LightBlinkDetector:
 
         return p, lamps, blink_cells
 
+
 def draw_vehicle(frame, v, grid=None):
     color = (0, 0, 255) if v.state == "CONFIRMED" else (0, 200, 0)
     x1, y1, x2, y2 = map(int, v.box)
@@ -403,10 +388,6 @@ class IouTracker:
 
     @staticmethod
     def iou(a, b):
-        ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
-        ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
-        inter = max(0, ix2 - ix1) * max(0, y2 - y1 if 'y2' in locals() else 0)  # bezpieczne
-        # standardowa implementacja IoU:
         x1, y1 = max(a[0], b[0]), max(a[1], b[1])
         x2, y2 = min(a[2], b[2]), min(a[3], b[3])
         inter = max(0, x2 - x1) * max(0, y2 - y1)
@@ -423,7 +404,7 @@ class IouTracker:
                 break
             if tid in used_t or bi in used_b:
                 continue
-            used_t.add(tid);
+            used_t.add(tid)
             used_b.add(bi)
             old, new, a = self.tracks[tid][0], boxes[bi], self.smooth
             box = tuple(a * o + (1 - a) * n for o, n in zip(old, new))

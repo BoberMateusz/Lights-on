@@ -32,23 +32,15 @@ TARGET_CLASSES: dict[int, ClassStyle] = {
 
 
 def build_frame_json(frame_id: int, pipeline_vehicles: list) -> str:
-    """
-    Formatuje JSON:
-    - Obiekty lądują w 'vehicles' TYLKO wtedy, gdy są potwierdzonymi pojazdami uprzywilejowanymi.
-    - Gdy emergency_active to False, 'vehicles' zwraca pustą tablicę [].
-    """
-    # Filtrujemy tylko pojazdy w stanie CONFIRMED (naprawdę uprzywilejowane)
     confirmed_vehicles = [v for v in pipeline_vehicles if v.state == "CONFIRMED"]
     emergency_active = len(confirmed_vehicles) > 0
 
     vehicles_output = []
-
-    # Jeśli wykryto pojazd uprzywilejowany, formatujemy wpisy
     if emergency_active:
         for v in confirmed_vehicles:
             vehicles_output.append({
                 "confidence": round(float(v.confidence), 4),
-                "box_2d": [int(x) for x in v.box]  # [x_min, y_min, x_max, y_max]
+                "box_2d": [int(x) for x in v.box]
             })
 
     output_data = {
@@ -57,6 +49,7 @@ def build_frame_json(frame_id: int, pipeline_vehicles: list) -> str:
     }
 
     return json.dumps(output_data, indent=2)
+
 
 class SimpleIoUTracker:
     """Stabilny tracker IoU z pamięcią i wygładzaniem ruchu."""
@@ -252,7 +245,7 @@ class VehicleDetector:
                 conf = float(score)
 
                 x1 = int(max(0, round((float(cx) - float(bw) / 2.0 - left) / scale)))
-                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - pad_y) / scale))) if 'pad_y' in locals() else int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
+                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
                 x2 = int(min(orig_w, round((float(cx) + float(bw) / 2.0 - left) / scale)))
                 y2 = int(min(orig_h, round((float(cy) + float(bh) / 2.0 - top) / scale)))
 
@@ -270,6 +263,10 @@ class VehicleDetector:
 
         raw_detections: list[dict] = []
         for x1, y1, x2, y2, conf, cid in candidates:
+            # Filtr odcięcia dolnej strefy (dashcam)
+            if y2 > (orig_h * 0.85):
+                continue
+
             raw_detections.append(
                 {
                     "class_id": cid,
@@ -284,125 +281,3 @@ class VehicleDetector:
 
         pipeline_detections = [(det["track_id"], det["bbox"]) for det in stats["vehicles"]]
         return frame, stats, pipeline_detections
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Wykrywanie pojazdów i sygnałów uprzywilejowanych w wideo.")
-    parser.add_argument("source", type=str, help="Ścieżka do pliku .mp4 lub '0' dla kamery")
-    parser.add_argument("-o", "--output", type=Path, default=None, help="Opcjonalny zapis wideo .mp4")
-    parser.add_argument("-c", "--conf", type=float, default=config.BASE_CONF_THRESHOLD, help="Próg pewności detekcji")
-    parser.add_argument("-d", "--device", type=str, default=config.OPENVINO_DEVICE, help="Urządzenie: GPU, CPU, NPU, AUTO")
-    parser.add_argument("--no-show", action="store_true", help="Nie wyświetlaj okna podglądu")
-    args = parser.parse_args()
-
-    is_webcam = args.source.isdigit()
-    source: int | str = int(args.source) if is_webcam else args.source
-
-    if not is_webcam:
-        video_path = Path(args.source)
-        if not video_path.is_file() or video_path.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
-            print(f"Błąd: Nieprawidłowy plik wideo: {args.source}", file=sys.stderr)
-            sys.exit(1)
-
-    cap = cv2.VideoCapture(source)
-    if not cap.isOpened():
-        print(f"Błąd: Nie udało się otworzyć źródła wideo: {args.source}", file=sys.stderr)
-        sys.exit(1)
-
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    model_path = ensure_openvino_model()
-    detector = VehicleDetector(model_path=model_path, device=args.device, conf_threshold=args.conf)
-
-    # Inicjalizacja EmergencyPipeline z analizatorem stroboskopu (jeśli jest dostępny)
-    try:
-        from emergency_detector import LightBlinkDetector
-        analyzer = LightBlinkDetector(fps=fps, window_seconds=config.WINDOW_SECONDS, grid=config.GRID_SIZE)
-    except ImportError:
-        analyzer = None
-
-    pipeline = None
-    if analyzer is not None:
-        pipeline = EmergencyPipeline(
-            analyzer=analyzer,
-            fps=fps,
-            decay=config.DECAY_RATE,
-            l_min=config.EVIDENCE_MIN,
-            l_max=config.EVIDENCE_MAX,
-            on_thr=config.CONFIRMED_ON_THRESHOLD,
-            off_thr=config.CONFIRMED_OFF_THRESHOLD,
-            assess_every=config.ASSESS_EVERY_N_FRAMES,
-            prior=config.PRIOR_EMERGENCY_PROB,
-        )
-
-    writer: cv2.VideoWriter | None = None
-    if args.output:
-        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(str(args.output), fourcc, fps, (w, h))
-
-    prev_time = time.perf_counter()
-    smooth_fps = 0.0
-    frame_idx = 0
-
-    try:
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret:
-                break
-
-            annotated, stats, pipeline_detections = detector.process_frame(frame)
-
-            processed_vehicles = []
-            if pipeline is not None:
-                processed_vehicles = pipeline.process(frame, pipeline_detections)
-
-            # --- GENEROWANIE JSON ---
-            if config.ENABLE_JSON_OUTPUT:
-                json_str = build_frame_json(frame_idx, processed_vehicles)
-                print(json_str)
-
-                if config.SAVE_JSON_TO_FILE:
-                    mode = "w" if frame_idx == 0 else "a"
-                    with open(config.OUTPUT_JSON_PATH, mode, encoding="utf-8") as f:
-                        f.write(json_str + "\n")
-
-            # --- RYSOWANIE RAMKI ORAZ HUD ---
-            for v in processed_vehicles:
-                x1, y1, x2, y2 = v.box
-                is_emergency = v.state == "CONFIRMED"
-                color = (0, 0, 255) if is_emergency else (0, 220, 0)
-                label = f"#{v.track_id} {'EMERGENCY' if is_emergency else 'Vehicle'}: {v.confidence:.0%}"
-
-                cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
-                (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-                cv2.rectangle(annotated, (x1, max(0, y1 - th - 6)), (x1 + tw + 6, y1), color, -1)
-                cv2.putText(annotated, label, (x1 + 3, max(th + 2, y1 - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
-
-            now = time.perf_counter()
-            inst_fps = 1.0 / max(1e-6, now - prev_time)
-            smooth_fps = inst_fps if smooth_fps == 0.0 else (0.9 * smooth_fps + 0.1 * inst_fps)
-            prev_time = now
-
-            hud = f"Device: {detector.device} | FPS: {smooth_fps:.1f} | Pojazdy: {stats['active_count']}"
-            cv2.rectangle(annotated, (10, 10), (550, 44), (20, 20, 20), -1)
-            cv2.putText(annotated, hud, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 180), 2)
-
-            if writer is not None:
-                writer.write(annotated)
-
-            if not args.no_show:
-                cv2.imshow("Detekcja pojazdow (OpenVINO)", annotated)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
-
-            frame_idx += 1
-    finally:
-        cap.release()
-        if writer is not None:
-            writer.release()
-        cv2.destroyAllWindows()
-
-
-if __name__ == "__main__":
-    main()

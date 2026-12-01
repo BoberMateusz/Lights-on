@@ -11,7 +11,6 @@ import time
 from pathlib import Path
 
 import cv2
-import numpy as np
 import openvino as ov
 
 import config
@@ -127,8 +126,7 @@ def run(args) -> None:
 
     print(f"Źródło: {args.source} ({fps:.1f} FPS, {'kamera' if live else 'plik'}) | "
           f"urządzenie: {detector.device} | siatka: {grid}")
-    print(f"Źródło: {args.source} ({fps:.1f} FPS, {'kamera' if live else 'plik'}) | "
-          f"urządzenie: {detector.device} | siatka: {grid}")
+
     try:
         while True:
             ok, frame = cap.read()
@@ -148,7 +146,6 @@ def run(args) -> None:
                 night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
-            # Optymalizacja FPS: pełna inferencja YOLO co 2 klatki, w międzyczasie tracker IoU
             run_yolo = (frame_no % 2 == 0)
             if run_yolo:
                 _, stats, _ = detector.process_frame(frame)
@@ -180,7 +177,7 @@ def run(args) -> None:
             if writer is not None or not args.no_show:
                 vis = frame.copy()
 
-                # RYSUJEMY WYŁĄCZNIE POTWIERDZONE POJAZDY UPRZYWILEJOWANE (żadnych zwykłych aut!)
+                # RYSUJEMY WYŁĄCZNIE POTWIERDZONE POJAZDY UPRZYWILEJOWANE
                 confirmed_visible = [v for v in visible if v.state == "CONFIRMED"]
                 for v in confirmed_visible:
                     draw_vehicle(vis, v, grid if show_grid else None)
@@ -223,13 +220,12 @@ def run(args) -> None:
                         if not show_masks:
                             cv2.destroyWindow("maski")
 
-
-            if not live:
+            # --- SYNCHRONIZACJA TEMPA ODTWARZANIA 1:1 (REALTIME) ---
+            if args.realtime and not live:
                 target_time = t_start + (frame_no + 1) / fps
                 sleep_duration = target_time - time.perf_counter()
                 if sleep_duration > 0:
                     time.sleep(sleep_duration)
-            # -------------------------------------------------------------
 
             frame_no += 1
             if args.max_frames and frame_no >= args.max_frames:
