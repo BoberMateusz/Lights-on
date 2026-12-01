@@ -35,7 +35,7 @@ class LightBlinkDetector:
                  min_blob_area=4, min_depth=0.5,
                  min_history_s=0.5, min_box_w=32,
                  p_red_only=0.50, p_single=0.505,
-                 top_margin=0.25, blue_h=(90, 135), min_cycles=2,
+                 top_margin=0.25, height_ratio=0.5, blue_h=(90, 135), min_cycles=2,
                  s_min_blue=80, v_min_blue=200,
                  p_blue_multi=0.80, tophat=20, tophat_k=0.3):
         """
@@ -89,6 +89,7 @@ class LightBlinkDetector:
         self.min_depth = min_depth
         self.min_history = max(4, int(fps * min_history_s))
         self.top_margin = top_margin
+        self.height_ratio = height_ratio
         self.min_box_w = min_box_w
         self.p_red_only = p_red_only
         self.p_single = p_single
@@ -199,9 +200,10 @@ class LightBlinkDetector:
           box    - analizowany box (z marginesem w górę, przycięty do klatki)"""
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
-        if box is not None and self.top_margin:
+        if box is not None:
             x1, y1, x2, y2 = box
-            box = (x1, y1 - self.top_margin * (y2 - y1), x2, y2)
+            h = y2 - y1
+            box = (x1, y1 - self.top_margin * h, x2, y1 + self.height_ratio * h)
         crop, box = self._crop(frame, box)
         rows, cols = self.grid
         if crop.shape[0] < rows or crop.shape[1] < cols:
@@ -404,6 +406,7 @@ class IouTracker:
         self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
         self.tracks = {}          # id -> [box, ile klatek niewidziany]
         self.next_id = 1
+
 
     @staticmethod
     def iou(a, b):
