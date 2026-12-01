@@ -381,8 +381,15 @@ def draw_vehicle(frame, v, grid=None):
 
 
 class IouTracker:
-    def __init__(self, iou_min=0.3, max_missing=10, smooth=0.5):
-        self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
+    """
+    Rygorystyczny tracker IoU zabezpieczony przed dziedziczeniem historii przez nowe auta.
+    Wyłącza buforowanie 'ghostów' dla alarmów, żeby nowe auto nie przejmowało starych stroboskopów.
+    """
+
+    def __init__(self, iou_min=0.3, max_missing=0, smooth=0.3):  # max_missing = 0 zabija ducha natychmiast!
+        self.iou_min = iou_min
+        self.max_missing = max_missing
+        self.smooth = smooth
         self.tracks = {}
         self.next_id = 1
 
@@ -410,11 +417,15 @@ class IouTracker:
             box = tuple(a * o + (1 - a) * n for o, n in zip(old, new))
             self.tracks[tid] = [box, 0]
             out[tid] = box
+
+        # Każdy nowy lub nienależący do ciągłości obiekt dostaje ŚWIEŻE ID i czystą historię
         for bi, b in enumerate(boxes):
             if bi not in used_b:
                 self.tracks[self.next_id] = [b, 0]
                 out[self.next_id] = b
                 self.next_id += 1
+
+        # Usuwamy stare tracki natychmiast, jeśli auto zniknęło lub klatka się nie zgadza
         for tid in list(self.tracks):
             if tid not in out:
                 self.tracks[tid][1] += 1
