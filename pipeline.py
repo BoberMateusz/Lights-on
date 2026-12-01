@@ -1,0 +1,136 @@
+"""
+Stan aut i decyzja "pojazd uprzywilejowany".
+
+Dla każdej klatki:
+  1. observe()  - analizator mierzy światła w boxie auta (jedna klatka)
+  2. historia   - pomiar trafia do obiektu Vehicle (okno ~1.5 s)
+  3. assess()   - analizator ocenia okno -> p(miga)
+  4. dowody     - p zamieniane na log-odds i dodawane do dowodów auta (stare wygasają)
+  5. histereza  - UNKNOWN -> CONFIRMED przy evidence > on_thr,
+                  CONFIRMED -> UNKNOWN dopiero przy evidence < off_thr
+"""
+import math
+from collections import deque
+from dataclasses import dataclass, field
+
+import numpy as np
+
+
+def logit(p, eps=1e-3):
+    """Prawdopodobieństwo -> log-odds. 0.5 -> 0, 0.9 -> +2.2, 0.1 -> -2.2"""
+    p = min(max(p, eps), 1 - eps)
+    return math.log(p / (1 - p))
+
+
+@dataclass
+class Vehicle:
+    track_id: int
+    box: tuple                       # box z detektora (bez marginesu)
+    maxlen: int                      # długość okna historii (klatki)
+    evidence: float = 0.0            # log-odds "uprzywilejowany"
+    state: str = "UNKNOWN"           # UNKNOWN / CONFIRMED
+    last_p: float = 0.5              # ostatnia ocena okna
+    lamps: list = field(default_factory=list)        # [(x1, y1, x2, y2, 'r'/'b', Hz)]
+    blink_cells: list = field(default_factory=list)  # do debugowania
+    analyzed_box: tuple = None       # box z marginesem, w którym liczono siatkę
+    first_seen: int = 0
+    last_seen: int = 0
+
+    def __post_init__(self):
+        self.r_hist = deque(maxlen=self.maxlen)
+        self.b_hist = deque(maxlen=self.maxlen)
+        self.blob_hist = deque(maxlen=self.maxlen)
+
+    @property
+    def probability(self):
+        """Dowody z powrotem jako prawdopodobieństwo 0..1."""
+        return 1 / (1 + math.exp(-self.evidence))
+
+
+def _center(b):
+    return (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+
+
+def _inside(pt, b):
+    return b is not None and b[0] <= pt[0] <= b[2] and b[1] <= pt[1] <= b[3]
+
+
+class EmergencyPipeline:
+    def __init__(self, analyzer, fps=30.0, decay=0.99, l_min=-3.0, l_max=6.0,
+                 on_thr=3.0, off_thr=1.0, max_missing_s=1.0):
+        """
+        decay    - ile dowodu zostaje po każdej klatce (0.99 -> wygasa w ~1-2 s)
+        l_min/max - granice dowodów; l_min nie pozwala zakopać się zbyt głęboko w minusie
+        on_thr   - próg wejścia w CONFIRMED (log-odds 3 ~ p 0.95)
+        off_thr  - próg wyjścia z CONFIRMED (log-odds 1 ~ p 0.73)
+        max_missing_s - po ilu sekundach niewidzenia usuwamy auto
+        """
+        self.an = analyzer
+        self.decay, self.l_min, self.l_max = decay, l_min, l_max
+        self.on_thr, self.off_thr = on_thr, off_thr
+        self.max_missing = int(fps * max_missing_s)
+        self.vehicles = {}           # track_id -> Vehicle
+        self.frame_idx = 0
+
+    def process(self, frame, detections):
+        """
+        frame      - klatka BGR
+        detections - [(track_id, box)], box = (x1, y1, x2, y2) albo None (cała klatka)
+        Zwraca listę wszystkich aut (także niewidocznych w tej klatce, ale jeszcze
+        nieusuniętych - sprawdź v.last_seen == pipeline.frame_idx - 1).
+        """
+        # --- A: obserwacja + ocena okna dla każdego auta
+        scored = []
+        for tid, box in detections:
+            v = self.vehicles.get(tid)
+            if v is None:
+                v = self.vehicles[tid] = Vehicle(tid, box, self.an.buffer_size,
+                                                 first_seen=self.frame_idx)
+            v.box, v.last_seen = box, self.frame_idx
+            obs = self.an.observe(frame, box)
+            if obs is None:
+                continue
+            v.analyzed_box = obs["box"]
+            v.r_hist.append(obs["r"])
+            v.b_hist.append(obs["b"])
+            v.blob_hist.append(obs["blobs"])
+            p, v.lamps, v.blink_cells = self.an.assess(
+                v.r_hist, v.b_hist, v.blob_hist, obs["box"])
+            scored.append([v, p])
+
+        # --- B: powiększony box jednego auta może zahaczyć o lampy sąsiada.
+        # Lampę zostawiamy przy aucie, w którego oryginalnym boxie leży jej środek
+        # (a gdy żaden jej nie zawiera - przy wszystkich).
+        for item in scored:
+            v, p = item
+            if not v.lamps:
+                continue
+            keep = [l for l in v.lamps
+                    if _inside(_center(l), v.box)
+                    or not any(_inside(_center(l), o.box) for o, _ in scored if o is not v)]
+            if not keep:                 # wszystkie migające lampy należą do sąsiada
+                item[1] = 0.47
+                v.blink_cells = []
+            v.lamps = keep
+
+        # --- C: dowody + histereza
+        for v, p in scored:
+            v.last_p = p
+            v.evidence = float(np.clip(v.evidence * self.decay + logit(p),
+                                       self.l_min, self.l_max))
+            if v.state == "UNKNOWN" and v.evidence > self.on_thr:
+                v.state = "CONFIRMED"
+            elif v.state == "CONFIRMED" and v.evidence < self.off_thr:
+                v.state = "UNKNOWN"
+
+        # --- D: sprzątanie aut, których dawno nie widać
+        for tid in [t for t, v in self.vehicles.items()
+                    if self.frame_idx - v.last_seen > self.max_missing]:
+            del self.vehicles[tid]
+
+        self.frame_idx += 1
+        return list(self.vehicles.values())
+
+    def confirmed(self):
+        """Auta uznane za uprzywilejowane."""
+        return [v for v in self.vehicles.values() if v.state == "CONFIRMED"]

@@ -1,20 +1,23 @@
 """
-Analiza dowolnego boxa: (1) czy są w nim kolorowe światła, (2) czy migają przez kilka klatek.
+Analizator świateł (bez pamięci): observe() - jedna klatka, assess() - ocena okna czasowego.
+Stan aut i decyzja są w pipeline.py (Vehicle, EmergencyPipeline).
 
 Uruchomienie:
     python light_detector.py video/clip-01.mp4            # zaznaczasz auto, tracker je śledzi
     python light_detector.py video/clip-01.mp4 --yolo yolo26n_openvino_model   # auta z YOLO
     python light_detector.py video/clip-01.mp4 --full     # cała klatka, gęstsza siatka
     dodatkowo: --save wynik.mp4  (zapis podglądu do pliku)
-Klawisze: q - wyjście, spacja - pauza, m - maski kolorów, n - kolejna klatka w pauzie,
+Klawisze: q - wyjście, spacja - pauza, m - maski kolorów, g - siatka komórek,
+          n - kolejna klatka w pauzie,
           r - zaznacz auto ponownie (np. gdy tracker je zgubi)
 Najlepszy tracker (CSRT) wymaga: pip install opencv-contrib-python
 """
 import argparse
-from collections import deque
 
 import cv2
 import numpy as np
+
+from pipeline import EmergencyPipeline
 
 
 class LightBlinkDetector:
@@ -22,12 +25,10 @@ class LightBlinkDetector:
                  v_min=190, s_min=100,
                  min_lit=0.02, min_amp=0.03, min_hz=1.0, max_hz=8.0,
                  min_blob_area=6, min_depth=0.5,
-                 min_history_s=0.8, hold_s=1.0, top_margin=0.15, blue_h=(85, 135), min_cycles=2):
+                 min_history_s=0.8, top_margin=0.15, blue_h=(85, 135), min_cycles=2):
         """
         min_history_s - po ilu sekundach historii zaczynamy decydować (wcześniej 1.5 s)
         min_cycles    - ile co najmniej zapaleń musi być w oknie, żeby uznać miganie
-        hold_s        - jak długo trzymamy decyzję "uprzywilejowany" po ostatnim
-                        wykryciu migania (stabilny wynik zamiast mrugania)
         top_margin    - o jaką część wysokości boxa rozszerzyć go w górę
                         (detektor aut często ucina belkę na dachu)
         min_depth     - minimalna głębokość migania (max-min)/max: lampa, która miga,
@@ -48,12 +49,10 @@ class LightBlinkDetector:
         self.min_blob_area = min_blob_area
         self.min_depth = min_depth
         self.min_history = max(4, int(fps * min_history_s))
-        self.hold = int(fps * hold_s)
         self.top_margin = top_margin
         self.blue_h = blue_h
         self.min_cycles = min_cycles
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        self.tracks = {}   # track_id -> {"r": deque, "b": deque, "blobs": deque}
 
     # ---------------------------------------------------------------- 1 klatka
     def masks(self, bgr):
@@ -119,220 +118,105 @@ class LightBlinkDetector:
             return 0.0
         return rising / (len(sig) / self.fps)
 
-    def update(self, frame, box=None, track_id=0):
-        """
-        frame    - klatka BGR (cała)
-        box      - (x1, y1, x2, y2) w pikselach klatki albo None = cała klatka
-        track_id - identyfikator obiektu; każdy ma osobną historię
-
-        Zwraca dict:
-          has_lights   - czy w TEJ klatce są jasne czerwone/niebieskie światła
-          lit_cells    - komórki ze światłem w tej klatce: [(wiersz, kol, 'r'/'b')]
-          ready        - czy historia jest już wystarczająco długa
-          blinking     - czy któraś komórka miga W TEJ CHWILI (surowy wynik, może mrugać)
-          emergency    - stabilna decyzja: miganie wykryte w ciągu ostatnich hold_s sekund
-          blink_cells  - [(wiersz, kol, 'r'/'b', Hz)]
-          corr         - korelacja najmocniej migającej komórki R i B (-1 = przeciwfaza)
-          score        - 0 / 0.6 (miga) / 0.95 (miga + czerwony/niebieski w przeciwfazie)
-          box          - analizowany box (z marginesem w górę, przycięty do klatki)
-          orig_box     - box, który przekazałaś (bez marginesu)
-          light_boxes  - światła widoczne w TEJ klatce, współrzędne całej klatki:
-                         [(x1, y1, x2, y2, 'r'/'b', migajace: bool)]
-          blink_boxes  - stabilne boxy MIGAJĄCYCH lamp (suma pozycji z okna czasowego,
-                         więc są też wtedy, gdy lampa akurat zgasła):
-                         [(x1, y1, x2, y2, 'r'/'b', Hz)]
-        """
-        orig_box = None if box is None else tuple(map(int, box))
+    def observe(self, frame, box):
+        """JEDNA klatka, bez pamięci.
+        box - (x1, y1, x2, y2) auta albo None = cała klatka.
+        Zwraca dict albo None (box za mały):
+          r, b   - ułamek świecących pikseli w komórkach siatki (wiersze, kolumny)
+          blobs  - plamy światła [(x1, y1, x2, y2, 'r'/'b')] znormalizowane 0..1 do boxa
+          box    - analizowany box (z marginesem w górę, przycięty do klatki)"""
         if box is not None and self.top_margin:
             x1, y1, x2, y2 = box
             box = (x1, y1 - self.top_margin * (y2 - y1), x2, y2)
         crop, box = self._crop(frame, box)
         rows, cols = self.grid
-        out = dict(has_lights=False, lit_cells=[], ready=False, blinking=False,
-                   emergency=False, blink_cells=[], corr=0.0, score=0.0, box=box,
-                   orig_box=orig_box, light_boxes=[], blink_boxes=[])
         if crop.shape[0] < rows or crop.shape[1] < cols:
-            return out
-        bx1, by1, bx2, by2 = box
-        cw, ch = (bx2 - bx1) / cols, (by2 - by1) / rows
-        bw, bh = bx2 - bx1, by2 - by1
-
-        # --- etap 1: czy są światła w tej klatce
+            return None
+        bw, bh = box[2] - box[0], box[3] - box[1]
         red, blue = self.masks(crop)
-        r_cells, b_cells = self._cells(red), self._cells(blue)
-        for key, C in (("r", r_cells), ("b", b_cells)):
-            for i, j in zip(*np.where(C >= self.min_lit)):
-                out["lit_cells"].append((int(i), int(j), key))
-        out["has_lights"] = bool(out["lit_cells"])
+        blobs = [(x1 / bw, y1 / bh, x2 / bw, y2 / bh, key)
+                 for key, mask in (("r", red), ("b", blue))
+                 for x1, y1, x2, y2 in self._blobs(mask)]
+        return {"r": self._cells(red), "b": self._cells(blue), "blobs": blobs, "box": box}
 
-        # plamy światła: lokalnie (wycinek) i znormalizowane do boxa 0..1,
-        # żeby historia "jechała" razem z autem
-        blobs_now, blobs_norm = [], []
-        for key, mask in (("r", red), ("b", blue)):
-            for x1, y1, x2, y2 in self._blobs(mask):
-                blobs_now.append((x1, y1, x2, y2, key))
-                blobs_norm.append((x1 / bw, y1 / bh, x2 / bw, y2 / bh, key))
-
-        # --- etap 2: historia i miganie
-        t = self.tracks.setdefault(track_id, {
-            "r": deque(maxlen=self.buffer_size), "b": deque(maxlen=self.buffer_size),
-            "blobs": deque(maxlen=self.buffer_size),
-            "n": 0, "last_pos": -10**9, "last_blink_norm": [], "last_score": 0.0})
-        t["n"] += 1
-        t["r"].append(r_cells)
-        t["b"].append(b_cells)
-        t["blobs"].append(blobs_norm)
-
-        def cell_of(x1, y1, x2, y2):
-            """Komórka siatki, w której leży środek plamy (współrzędne wycinka)."""
-            cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-            return min(rows - 1, int(cy / ch)), min(cols - 1, int(cx / cw))
-
-        def emit_light_boxes(blink_set):
-            for x1, y1, x2, y2, key in blobs_now:
-                migajace = (*cell_of(x1, y1, x2, y2), key) in blink_set
-                out["light_boxes"].append(
-                    (x1 + bx1, y1 + by1, x2 + bx1, y2 + by1, key, migajace))
-
-        def apply_hold():
-            """Stabilizacja: jeśli niedawno wykryliśmy miganie, trzymamy decyzję
-            i ostatnie boxy lamp (przeliczone na aktualną pozycję auta)."""
-            if out["blinking"]:
-                t["last_pos"] = t["n"]
-                t["last_score"] = out["score"]
-                t["last_blink_norm"] = [((x1 - bx1) / bw, (y1 - by1) / bh,
-                                         (x2 - bx1) / bw, (y2 - by1) / bh, k, hz)
-                                        for x1, y1, x2, y2, k, hz in out["blink_boxes"]]
-            elif t["n"] - t["last_pos"] <= self.hold:
-                out["score"] = t["last_score"]
-                out["blink_boxes"] = [(int(bx1 + a * bw), int(by1 + b * bh),
-                                       int(bx1 + c * bw), int(by1 + d * bh), k, hz)
-                                      for a, b, c, d, k, hz in t["last_blink_norm"]]
-            out["emergency"] = t["n"] - t["last_pos"] <= self.hold
-
-        if len(t["r"]) < self.min_history:
-            emit_light_boxes(set())
-            apply_hold()
-            return out
-        out["ready"] = True
-
-        R, B = np.stack(t["r"]), np.stack(t["b"])        # (czas, wiersze, kolumny)
-        best = {"r": None, "b": None}
+    def assess(self, r_hist, b_hist, blob_hist, box):
+        """Ocena okna czasowego. Historia przychodzi z zewnątrz (z obiektu auta).
+        box - analizowany box z ostatniej obserwacji (obs["box"]).
+        Zwraca (p, lamps, blink_cells):
+          p           - 0.5 za mało historii / 0.47 nie miga / 0.75 miga /
+                        0.9 miga + czerwony i niebieski w przeciwfazie
+          lamps       - boxy migających lamp [(x1, y1, x2, y2, 'r'/'b', Hz)]
+          blink_cells - migające komórki [(wiersz, kol, 'r'/'b', Hz)]"""
+        if len(r_hist) < self.min_history:
+            return 0.5, [], []
+        rows, cols = self.grid
+        R, B = np.stack(r_hist), np.stack(b_hist)          # (czas, wiersze, kolumny)
+        blink_cells, best = [], {"r": None, "b": None}
         for key, S in (("r", R), ("b", B)):
             N = self._neighborhood(S)
             amps = np.ptp(S, axis=0)                       # amplituda każdej komórki
             for i, j in zip(*np.where(amps >= self.min_amp)):
                 hz = self._blink_hz(S[:, i, j])
-                if not (self.min_hz <= hz <= self.max_hz):
-                    continue
-                # Test przeciw drganiu boxa: stałe światło przesuwające się między
-                # sąsiednimi komórkami "miga" w pojedynczej komórce, ale suma
-                # komórki z sąsiadami jest wtedy stała. Prawdziwa lampa gaśnie
-                # naprawdę, więc suma z sąsiadami też migocze.
-                hz_nb = self._blink_hz(N[:, i, j])
-                if self.min_hz <= hz_nb <= self.max_hz:
-                    out["blink_cells"].append((int(i), int(j), key, round(hz, 1)))
+                # drugi warunek: suma z sąsiadami też musi migać - odrzuca stałe
+                # światło, które tylko przesuwa się między komórkami przy drganiu boxa
+                if (self.min_hz <= hz <= self.max_hz and
+                        self.min_hz <= self._blink_hz(N[:, i, j]) <= self.max_hz):
+                    blink_cells.append((int(i), int(j), key, round(hz, 1)))
                     if best[key] is None or amps[i, j] > np.ptp(best[key]):
                         best[key] = S[:, i, j]
+        if not blink_cells:
+            return 0.47, [], []                            # słaby dowód "przeciw"
 
-        out["blinking"] = bool(out["blink_cells"])
-        blink_set = {(i, j, k) for i, j, k, _ in out["blink_cells"]}
-        emit_light_boxes(blink_set)
-
-        # stabilne boxy migających lamp: suma wszystkich plam z okna,
-        # które leżały w migającej komórce, przeliczona na AKTUALNY box auta
-        for i, j, key, hz in out["blink_cells"]:
-            xs1, ys1, xs2, ys2 = [], [], [], []
-            for frame_blobs in t["blobs"]:
-                for nx1, ny1, nx2, ny2, k in frame_blobs:
-                    if k != key:
-                        continue
-                    if cell_of(nx1 * bw, ny1 * bh, nx2 * bw, ny2 * bh) == (i, j):
-                        xs1.append(nx1); ys1.append(ny1); xs2.append(nx2); ys2.append(ny2)
-            if xs1:
-                out["blink_boxes"].append((
-                    int(bx1 + min(xs1) * bw), int(by1 + min(ys1) * bh),
-                    int(bx1 + max(xs2) * bw), int(by1 + max(ys2) * bh), key, hz))
-
+        corr = 0.0
         sr, sb = best["r"], best["b"]
         if sr is not None and sb is not None and np.std(sr) > 0 and np.std(sb) > 0:
-            out["corr"] = float(np.corrcoef(sr, sb)[0, 1])
-        if out["blinking"]:
-            out["score"] = 0.95 if out["corr"] < -0.3 else 0.6
-        apply_hold()
-        return out
+            corr = float(np.corrcoef(sr, sb)[0, 1])
+        p = 0.9 if corr < -0.3 else 0.75
 
-    def forget(self, active_track_ids):
-        active = set(active_track_ids)
-        for tid in list(self.tracks):
-            if tid not in active:
-                del self.tracks[tid]
-
-
-def resolve_shared_lights(results):
-    """Kilka aut naraz: box z marginesem jednego auta może zahaczyć o lampy sąsiada.
-    results: {track_id: wynik update()}. Lampę zostawiamy tylko przy aucie, w którego
-    ORYGINALNYM boxie leży jej środek (a gdy żaden jej nie zawiera - przy wszystkich).
-    Modyfikuje wyniki w miejscu."""
-    def inside(pt, b):
-        return b is not None and b[0] <= pt[0] <= b[2] and b[1] <= pt[1] <= b[3]
-
-    for tid, res in results.items():
-        keep = []
-        for lb in res["blink_boxes"]:
-            c = ((lb[0] + lb[2]) / 2, (lb[1] + lb[3]) / 2)
-            mine = inside(c, res["orig_box"])
-            other = any(inside(c, r["orig_box"]) for t, r in results.items() if t != tid)
-            if mine or not other:
-                keep.append(lb)
-        if res["blink_boxes"] and not keep:
-            res["blinking"] = res["emergency"] = False
-            res["score"] = 0.0
-        res["blink_boxes"] = keep
-    return results
+        # stabilne boxy lamp: plamy z całego okna, które leżały w migających komórkach
+        x1, y1, x2, y2 = box
+        bw, bh = x2 - x1, y2 - y1
+        lamps = []
+        for i, j, key, hz in blink_cells:
+            sel = [b for fb in blob_hist for b in fb if b[4] == key
+                   and min(rows - 1, int((b[1] + b[3]) / 2 * rows)) == i
+                   and min(cols - 1, int((b[0] + b[2]) / 2 * cols)) == j]
+            if sel:
+                lamps.append((int(x1 + min(b[0] for b in sel) * bw),
+                              int(y1 + min(b[1] for b in sel) * bh),
+                              int(x1 + max(b[2] for b in sel) * bw),
+                              int(y1 + max(b[3] for b in sel) * bh), key, hz))
+        return p, lamps, blink_cells
 
 
 # =========================================================================
 # Podgląd
 # =========================================================================
-def draw_result(frame, res, grid):
-    x1, y1, x2, y2 = res["box"]
-    rows, cols = grid
-    cw, ch = (x2 - x1) / cols, (y2 - y1) / rows
-
-    lit = {(i, j) for i, j, _ in res["lit_cells"]}
-    blink = {(i, j): k for i, j, k, _ in res["blink_cells"]}
-    for i in range(rows):
-        for j in range(cols):
-            p1 = (int(x1 + j * cw), int(y1 + i * ch))
-            p2 = (int(x1 + (j + 1) * cw), int(y1 + (i + 1) * ch))
-            if (i, j) in blink:
-                col = (0, 0, 255) if blink[(i, j)] == "r" else (255, 0, 0)
-                cv2.rectangle(frame, p1, p2, col, 1)
-            elif (i, j) in lit:
-                cv2.rectangle(frame, p1, p2, (0, 255, 255), 1)
-            else:
-                cv2.rectangle(frame, p1, p2, (80, 80, 80), 1)
-
-    # światła z tej klatki: cienkie (żółte = nie miga, kolor = miga)
-    for lx1, ly1, lx2, ly2, k, migajace in res["light_boxes"]:
-        col = ((0, 0, 255) if k == "r" else (255, 0, 0)) if migajace else (0, 255, 255)
-        cv2.rectangle(frame, (lx1, ly1), (lx2, ly2), col, 1)
-    # stabilne boxy migających lamp: grube, z częstotliwością
-    for lx1, ly1, lx2, ly2, k, hz in res["blink_boxes"]:
+def draw_vehicle(frame, v, grid=None):
+    """Rysuje auto (czerwone = CONFIRMED), jego p i boxy migających lamp.
+    grid - jeśli podany, rysuje też siatkę komórek (debug)."""
+    color = (0, 0, 255) if v.state == "CONFIRMED" else (0, 200, 0)
+    x1, y1, x2, y2 = map(int, v.box)
+    if grid is not None and v.analyzed_box is not None:
+        ax1, ay1, ax2, ay2 = v.analyzed_box
+        rows, cols = grid
+        cw, ch = (ax2 - ax1) / cols, (ay2 - ay1) / rows
+        hot = {(i, j): k for i, j, k, _ in v.blink_cells}
+        for i in range(rows):
+            for j in range(cols):
+                c = {"r": (0, 0, 255), "b": (255, 0, 0)}.get(hot.get((i, j)), (80, 80, 80))
+                cv2.rectangle(frame, (int(ax1 + j * cw), int(ay1 + i * ch)),
+                              (int(ax1 + (j + 1) * cw), int(ay1 + (i + 1) * ch)), c, 1)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    label = ("UPRZYWILEJOWANY " if v.state == "CONFIRMED" else "") + \
+            f"#{v.track_id} p={v.probability:.2f}"
+    cv2.putText(frame, label, (x1, max(15, y1 - 6)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+    for lx1, ly1, lx2, ly2, k, hz in v.lamps:
         col = (0, 0, 255) if k == "r" else (255, 0, 0)
         cv2.rectangle(frame, (lx1 - 2, ly1 - 2), (lx2 + 2, ly2 + 2), col, 2)
         cv2.putText(frame, f"{hz}Hz", (lx1, ly2 + 14),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1)
-
-    color = (0, 0, 255) if res["emergency"] else (0, 200, 0)
-    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-    txt = ("UPRZYWILEJOWANY " if res["emergency"] else "") + (
-        f"blink={int(res['blinking'])} score={res['score']:.2f}")
-    if not res["ready"]:
-        txt += " (zbieram historie...)"
-    cv2.putText(frame, txt, (x1 + 5, max(20, y1 - 8)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
 
 
 def create_tracker():
@@ -389,7 +273,8 @@ def main():
         writer = cv2.VideoWriter(a.save, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
 
     det = LightBlinkDetector(fps=fps, grid=grid)
-    paused, show_m = False, False
+    pipeline = EmergencyPipeline(det, fps=fps)
+    paused, show_m, show_grid = False, False, False
     while ok:
         vis = frame.copy()
 
@@ -410,13 +295,10 @@ def main():
         elif a.full:
             boxes[0] = None
 
-        # ---- analiza świateł dla każdego auta
-        results = {tid: det.update(frame, b, track_id=tid) for tid, b in boxes.items()}
-        resolve_shared_lights(results)
-        if model is not None:
-            det.forget(list(boxes))
-        for res in results.values():
-            draw_result(vis, res, grid)
+        # ---- analiza świateł + decyzja dla każdego auta
+        for v in pipeline.process(frame, list(boxes.items())):
+            if v.last_seen == pipeline.frame_idx - 1:      # rysuj tylko auta z tej klatki
+                draw_vehicle(vis, v, grid if show_grid else None)
 
         if lost:
             cv2.putText(vis, "Auto zgubione - wcisnij r, zeby zaznaczyc ponownie",
@@ -441,10 +323,11 @@ def main():
             show_m = not show_m
             if not show_m:
                 cv2.destroyWindow("maski")
+        elif key == ord("g"):
+            show_grid = not show_grid
         elif key == ord("r") and tracker is not None:
             tracker = select_and_track(frame)
-            det.forget([])          # nowe auto = czysta historia
-            track_id += 1
+            track_id += 1           # nowe auto = nowy obiekt Vehicle, czysta historia
         if not paused or key == ord("n"):
             ok, frame = cap.read()
 
