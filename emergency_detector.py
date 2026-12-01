@@ -7,7 +7,7 @@ Uruchomienie:
     python light_detector.py video/clip-01.mp4 --yolo yolo26n_openvino_model   # auta z YOLO
     python light_detector.py video/clip-01.mp4 --full     # cała klatka, gęstsza siatka
     dodatkowo: --save wynik.mp4  (zapis podglądu do pliku)
-               --team              (detektor zespołu na GPU + tracker IoU - najszybciej)
+               --team              (detektor zespołu z detect_video.py, OpenVINO na GPU)
                --device intel:gpu  (YOLO na zintegrowanej grafice)
                --realtime          (odtwarzanie w tempie nagrania)
                --yolo-every 2      (YOLO co 2. klatkę - prawie 2x szybciej)
@@ -30,13 +30,17 @@ class LightBlinkDetector:
                  v_min=190, s_min=100,
                  min_lit=0.02, min_amp=0.03, min_hz=1.0, max_hz=8.0,
                  min_blob_area=6, min_depth=0.5,
-                 min_history_s=0.8, min_box_w=40, p_red_only=0.5, top_margin=0.15, blue_h=(85, 135), min_cycles=2):
+                 min_history_s=0.8, min_box_w=40, p_red_only=0.5, p_single=0.6, top_margin=0.15, blue_h=(85, 135), min_cycles=2):
         """
         min_history_s - po ilu sekundach historii zaczynamy decydować (wcześniej 1.5 s)
         p_red_only    - ocena, gdy miga TYLKO czerwony. Domyślnie 0.5 = brak dowodu,
                         bo w Europie sygnały uprzywilejowane są niebieskie, a migający
                         czerwono-pomarańczowy to zwykle kierunkowskaz albo awaryjne
                         (pomarańcz w nocy przepala się do czerwonego). Dla USA podnieś.
+        p_single      - ocena, gdy miga tylko JEDNA niebieska komórka. Belka/lampy
+                        radiowozu prawie zawsze zajmują kilka komórek (lewa/prawa
+                        lampa), a pojedyncza migocząca plamka to często latarnia
+                        w tle - słabszy dowód, auto potwierdza się wolniej
         min_box_w     - minimalna szerokość boxa (px); mniejsze auta są za małe,
                         żeby wiarygodnie ocenić światła - nie liczymy ich wcale
         min_cycles    - ile co najmniej zapaleń musi być w oknie, żeby uznać miganie
@@ -63,6 +67,7 @@ class LightBlinkDetector:
         self.top_margin = top_margin
         self.min_box_w = min_box_w
         self.p_red_only = p_red_only
+        self.p_single = p_single
         self.blue_h = blue_h
         self.min_cycles = min_cycles
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -159,7 +164,8 @@ class LightBlinkDetector:
         """Ocena okna czasowego. Historia przychodzi z zewnątrz (z obiektu auta).
         box - analizowany box z ostatniej obserwacji (obs["box"]).
         Zwraca (p, lamps, blink_cells):
-          p           - 0.5 za mało historii / 0.47 nie miga / 0.75 miga niebieski /
+          p           - 0.5 za mało historii / 0.47 nie miga / p_single miga 1 komórka /
+                        0.75 miga niebieski w kilku komórkach /
                         0.9 czerwony i niebieski w przeciwfazie / p_red_only miga tylko czerwony
           lamps       - boxy migających lamp [(x1, y1, x2, y2, 'r'/'b', Hz)]
           blink_cells - migające komórki [(wiersz, kol, 'r'/'b', Hz)]"""
@@ -191,8 +197,10 @@ class LightBlinkDetector:
             corr = float(np.corrcoef(sr, sb)[0, 1])
         if corr < -0.3:
             p = 0.9                                        # czerwony i niebieski naprzemiennie
+        elif sum(k == "b" for _, _, k, _ in blink_cells) >= 2:
+            p = 0.75                                       # miga niebieski w kilku miejscach
         elif any(k == "b" for _, _, k, _ in blink_cells):
-            p = 0.75                                       # miga niebieski
+            p = self.p_single                              # miga jedna niebieska komórka
         else:
             p = self.p_red_only                            # miga tylko czerwony
 
@@ -291,6 +299,30 @@ class IouTracker:
         return out
 
 
+def team_boxes(result, team, iou_tracker, frame_shape):
+    """Wynik detektora zespołu (detect_video.VehicleDetector) -> {track_id: box}.
+
+    1. Pomijamy boxy "dryfujące": tracker zespołu przez 15 klatek trzyma stary box
+       auta, którego detektor już nie widzi. Taki box stoi w miejscu, a obraz pod nim
+       się przesuwa - kolorowe światła z tła przechodzą przez komórki i wygląda to
+       jak miganie.
+    2. Pomijamy maskę własnego auta (kamera samochodowa): szeroki box przy dolnej
+       krawędzi kadru. Na masce odbijają się światła radiowozu przed nami.
+    3. ID nadaje nasz IouTracker bez względu na klasę. Tracker zespołu łączy tylko
+       boxy tej samej klasy, a YOLO często zmienia klasę vana (car/bus/truck) -
+       każda zmiana to nowe ID i utrata historii migania.
+    """
+    H, W = frame_shape[:2]
+    if isinstance(result, dict):                       # wersja z maina
+        dets = [d for d in result["vehicles"]
+                if team.tracker.tracks.get(d.get("track_id"), {}).get("missed", 0) == 0]
+    else:                                              # starsza wersja: lista detekcji
+        dets = result
+    boxes = [d["bbox"] for d in dets
+             if not (d["bbox"][3] >= 0.97 * H and d["bbox"][2] - d["bbox"][0] >= 0.4 * W)]
+    return iou_tracker.update(boxes)
+
+
 def create_tracker():
     """CSRT jest najdokładniejszy, ale wymaga opencv-contrib-python.
     MIL jest w zwykłym opencv-python - słabszy, ale zawsze dostępny."""
@@ -319,8 +351,8 @@ def main():
     ap.add_argument("--yolo", metavar="MODEL", help="auta z YOLO + tracking, np. yolo26n_openvino_model")
     ap.add_argument("--grid", type=int, nargs=2, default=None, metavar=("WIERSZE", "KOLUMNY"))
     ap.add_argument("--team", action="store_true",
-                    help="auta z detektora zespołu (detect_video.VehicleDetector, OpenVINO na GPU)"
-                         " + prosty tracker IoU - najszybsza opcja")
+                    help="auta z detektora zespołu (detect_video.VehicleDetector, OpenVINO na GPU,"
+                         " z własnym trackerem) - najszybsza opcja")
     ap.add_argument("--device", default=None,
                     help="--team: GPU / CPU / NPU (domyślnie GPU);"
                          " --yolo: intel:gpu / intel:npu / intel:cpu")
@@ -343,9 +375,9 @@ def main():
         grid = tuple(a.grid) if a.grid else (8, 8)
     elif a.team:
         from detect_video import VehicleDetector, ensure_openvino_model
-        team = VehicleDetector(ensure_openvino_model(), device=a.device or "GPU",
-                               conf_threshold=0.35)
-        iou_tracker = IouTracker(max_missing=int(fps / 3))
+        team = VehicleDetector(ensure_openvino_model(), device=a.device or "GPU")
+        # wygładzanie słabsze, bo detektor zespołu już wygładza boxy
+        iou_tracker = IouTracker(max_missing=int(fps / 3), smooth=0.3)
         grid = tuple(a.grid) if a.grid else (4, 4)
     elif a.yolo:
         from ultralytics import YOLO
@@ -377,8 +409,8 @@ def main():
                 t0 = time.perf_counter()
                 # kopia: detektor zespołu rysuje swoje ramki na klatce, którą dostaje,
                 # a te kolorowe ramki zepsułyby analizę kolorów świateł
-                _, dets = team.process_frame(frame.copy())
-                yolo_boxes = iou_tracker.update([d["bbox"] for d in dets])
+                _, result = team.process_frame(frame.copy())
+                yolo_boxes = team_boxes(result, team, iou_tracker, frame.shape)
                 t_yolo = 0.9 * t_yolo + 0.1 * (time.perf_counter() - t0)
             boxes = dict(yolo_boxes)
         elif model is not None:

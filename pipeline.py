@@ -135,17 +135,21 @@ class EmergencyPipeline:
                 v.r_hist.window(), v.b_hist.window(), v.blob_hist, obs["box"])
             scored.append([v, p])
 
-        # --- B: powiększony box jednego auta może zahaczyć o lampy sąsiada.
-        # Lampę zostawiamy przy aucie, w którego oryginalnym boxie leży jej środek
-        # (a gdy żaden jej nie zawiera - przy wszystkich).
+        # --- B: które migające lampy naprawdę należą do auta
+        # - lampa w całości nad dachem (w marginesie) to zwykle światła z tła,
+        # - powiększony box może zahaczyć o lampy sąsiada: lampę zostawiamy przy aucie,
+        #   w którego oryginalnym boxie leży jej środek (gdy żaden - przy wszystkich).
         for item in scored:
             v, p = item
             if not v.lamps:
                 continue
             keep = [l for l in v.lamps
-                    if _inside(_center(l), v.box)
-                    or not any(_inside(_center(l), o.box) for o, _ in scored if o is not v)]
-            if not keep:                 # wszystkie migające lampy należą do sąsiada
+                    if l[3] >= v.box[1]          # lampa musi dotykać auta: sama poświata
+                                                 # nad dachem to zwykle tło (latarnie)
+                    and (_inside(_center(l), v.box)
+                         or not any(_inside(_center(l), o.box)
+                                    for o, _ in scored if o is not v))]
+            if not keep:                 # żadna migająca lampa nie należy do tego auta
                 item[1] = 0.47
                 v.blink_cells = []
             v.lamps = keep
