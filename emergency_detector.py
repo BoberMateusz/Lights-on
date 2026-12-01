@@ -1,5 +1,5 @@
 """
-Analizator świateł (USA & EU): analiza górnej połowy pojazdu (dach, grill, reflektory, deska).
+Analizator świateł oraz filtr nachodzących na siebie pojazdów w kolumnie (IoU NMS).
 """
 import cv2
 import numpy as np
@@ -160,14 +160,12 @@ class LightBlinkDetector:
         return 0.0
 
     def observe(self, frame, box):
-        """Analiza górne 50% pojazdu (odrzucamy dolne światła stopu i zderzak)."""
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
 
         x1, y1, x2, y2 = map(int, box) if box is not None else (0, 0, frame.shape[1], frame.shape[0])
         bw, bh = x2 - x1, y2 - y1
 
-        # Zmieniono z 0.85 na 0.50 -> Analizujemy wyłącznie górne 50% wysokości pojazdu
         if box is not None:
             scan_y2 = y1 + int(bh * 0.50)
             crop = frame[y1:scan_y2, x1:x2]
@@ -334,7 +332,7 @@ def draw_vehicle(frame, v, grid=None):
 
 
 class IouTracker:
-    def __init__(self, iou_min=0.3, max_missing=0, smooth=0.3):
+    def __init__(self, iou_min=0.5, max_missing=0, smooth=0.3):  # Zwiększono iou_min z 0.3 do 0.5
         self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
         self.tracks = {}
         self.next_id = 1
@@ -382,27 +380,20 @@ def _own_car(x1, y1, x2, y2, W, H):
 
 def team_boxes(result, team, iou_tracker, frame_shape):
     H, W = frame_shape[:2]
-    boxes = []
+    raw_boxes = []
 
     if isinstance(result, dict):
         dets = result.get("vehicles", [])
         for d in dets:
             if not isinstance(d, dict):
                 continue
-            track_id = d.get("track_id")
-            tracks = getattr(getattr(team, "tracker", None), "tracks", {})
-            if track_id is not None and isinstance(tracks, dict):
-                track = tracks.get(track_id)
-                if track is not None:
-                    missed = track.get("missed", 0) if isinstance(track, dict) else 0
-                    if missed != 0:
-                        continue
             bbox = d.get("bbox")
+            conf = d.get("confidence", 1.0)
             if bbox is None or len(bbox) < 4:
                 continue
             x1, y1, x2, y2 = map(float, bbox[:4])
             if not _own_car(x1, y1, x2, y2, W, H):
-                boxes.append((x1, y1, x2, y2))
+                raw_boxes.append((x1, y1, x2, y2, conf))
     else:
         if isinstance(result, np.ndarray):
             arr = result
@@ -419,11 +410,12 @@ def team_boxes(result, team, iou_tracker, frame_shape):
         elif arr.ndim == 2:
             dets = list(arr)
         else:
-            raise ValueError(f"Nieobsługiwany kształt wyniku team.process_frame(): {arr.shape}")
+            raise ValueError(f"Nieobsługiwany kształt wyniku: {arr.shape}")
 
         for d in dets:
             if isinstance(d, dict):
                 bbox = d.get("bbox")
+                conf = d.get("confidence", 1.0)
                 if bbox is None or len(bbox) < 4:
                     continue
                 x1, y1, x2, y2 = map(float, bbox[:4])
@@ -432,8 +424,31 @@ def team_boxes(result, team, iou_tracker, frame_shape):
                 if len(d) < 4:
                     continue
                 x1, y1, x2, y2 = map(float, d[:4])
+                conf = float(d[4]) if len(d) > 4 else 1.0
 
             if not _own_car(x1, y1, x2, y2, W, H):
-                boxes.append((x1, y1, x2, y2))
+                raw_boxes.append((x1, y1, x2, y2, conf))
 
+    # Wewnętrzny NMS odrzucający mocno nachodzące na siebie ramki (zapobiega sklejaniu aut w kolumnie)
+    raw_boxes.sort(key=lambda x: x[4], reverse=True)
+    filtered_boxes = []
+    for b in raw_boxes:
+        bx1, by1, bx2, by2, _ = b
+        overlap = False
+        for fx1, fy1, fx2, fy2, _ in filtered_boxes:
+            ix1, iy1 = max(bx1, fx1), max(by1, fy1)
+            ix2, iy2 = min(bx2, fx2), min(by2, fy2)
+            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+            if inter > 0:
+                area_a = (bx2 - bx1) * (by2 - by1)
+                area_b = (fx2 - fx1) * (by2 - by1)
+                union = area_a + area_b - inter
+                iou = inter / union if union > 0 else 0.0
+                if iou > 0.30:  # jeśli nachodzą na siebie > 30%, odrzucamy słabszą ramkę
+                    overlap = True
+                    break
+        if not overlap:
+            filtered_boxes.append(b)
+
+    boxes = [(b[0], b[1], b[2], b[3]) for b in filtered_boxes]
     return iou_tracker.update(boxes)
