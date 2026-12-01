@@ -1,5 +1,5 @@
 """
-Stan aut i decyzja "pojazd uprzywilejowany" (Wersja wysoce czuła na realne pojazdy).
+Stan aut i decyzja "pojazd uprzywilejowany" (Wysoka czułość dla USA / EU).
 """
 import math
 from collections import deque
@@ -80,14 +80,8 @@ def _inside(pt, b):
 
 
 class EmergencyPipeline:
-    def __init__(self, analyzer, fps=30.0, decay=0.98, l_min=-3.0, l_max=6.0,
-                 on_thr=2.0, off_thr=0.8, max_missing_s=0.5, assess_every=2, prior=0.05):
-        """
-        Zoptymalizowany potok o wysokiej czułości:
-        - decay = 0.98 (wolniejsze wygaszanie dowodów, stabilniejszy stan)
-        - max_missing_s = 0.5 (pozwala przetrwać krótkie zasłonięcie pojazdu)
-        - assess_every = 2 (szybsza ocena co 2 klatki)
-        """
+    def __init__(self, analyzer, fps=30.0, decay=0.97, l_min=-3.0, l_max=6.0,
+                 on_thr=1.8, off_thr=0.7, max_missing_s=0.4, assess_every=2, prior=0.05):
         self.an = analyzer
         self.decay, self.l_min, self.l_max = decay, l_min, l_max
         self.on_thr, self.off_thr = on_thr, off_thr
@@ -101,7 +95,6 @@ class EmergencyPipeline:
     def process(self, frame, detections):
         active_ids = {tid for tid, _ in detections}
 
-        # Czyszczenie śladów, których długo nie widać (ale z zachowaniem bufora 0.5s)
         for tid in list(self.vehicles.keys()):
             if tid not in active_ids and (self.frame_idx - self.vehicles[tid].last_seen > self.max_missing):
                 del self.vehicles[tid]
@@ -137,7 +130,7 @@ class EmergencyPipeline:
                 if p != 0.5:
                     item[1] = 0.47
                 v.blink_cells = []
-                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1) # Łagodniejsze kara
+                v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
                 continue
 
             keep = [
@@ -157,7 +150,7 @@ class EmergencyPipeline:
                 v.blink_cells = []
                 v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
             else:
-                if p >= 0.65:  # Obniżony próg pewności pojedynczej oceny
+                if p >= 0.60:
                     v.consecutive_valid_frames += 1
                 else:
                     v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
@@ -165,15 +158,15 @@ class EmergencyPipeline:
             v.lamps = keep
 
         k = self.assess_every
-        # Skrócony wymóg ciągłości: wystarczy ok. 0.35 sekundy (np. 10-11 klatek) pewnego sygnału
-        min_required_frames = int(self.fps * 0.35)
+        # Szybki zapłon: wystarczy ok. 0.3 sekundy ciągłości (ok. 9 klatek)
+        min_required_frames = int(self.fps * 0.3)
 
         for v, p in scored:
             v.last_p = p
 
             effective_p = p
             if v.consecutive_valid_frames < min_required_frames:
-                effective_p = 0.48  # Lekko podbita neutralność
+                effective_p = 0.48
 
             v.evidence = float(np.clip(
                 v.evidence * self.decay ** k + logit(effective_p),

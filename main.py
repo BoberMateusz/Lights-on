@@ -1,8 +1,5 @@
 """
-main.py - jeden punkt wejścia do całego projektu detekcji pojazdów uprzywilejowanych.
-
-    YOLO26 (OpenVINO) co 2 klatki + IoU Tracker  ->  analiza świateł (czerwone/niebieskie/białe, Hz + FFT)
-    -> EmergencyPipeline (dowody log-odds + histereza) -> HUD + JSON
+main.py - główny plik uruchomieniowy projektu.
 """
 import argparse
 import json
@@ -104,7 +101,7 @@ def run(args) -> None:
     detector = build_detector(args)
     analyzer = build_analyzer(fps, grid)
     pipeline = build_pipeline(analyzer, fps)
-    iou_tracker = IouTracker(max_missing=int(fps / 4), smooth=0.3)
+    iou_tracker = IouTracker(max_missing=0, smooth=0.3)
 
     writer = None
     if args.output:
@@ -177,7 +174,6 @@ def run(args) -> None:
             if writer is not None or not args.no_show:
                 vis = frame.copy()
 
-                # RYSUJEMY WYŁĄCZNIE POTWIERDZONE POJAZDY UPRZYWILEJOWANE
                 confirmed_visible = [v for v in visible if v.state == "CONFIRMED"]
                 for v in confirmed_visible:
                     draw_vehicle(vis, v, grid if show_grid else None)
@@ -220,7 +216,6 @@ def run(args) -> None:
                         if not show_masks:
                             cv2.destroyWindow("maski")
 
-            # --- SYNCHRONIZACJA TEMPA ODTWARZANIA 1:1 (REALTIME) ---
             if args.realtime and not live:
                 target_time = t_start + (frame_no + 1) / fps
                 sleep_duration = target_time - time.perf_counter()
@@ -240,28 +235,18 @@ def run(args) -> None:
             json_file.close()
         cv2.destroyAllWindows()
 
-    elapsed = (time.perf_counter() - t_start) if t_start else 0.0
-    print(f"\nPrzetworzono {frame_no} klatek w {elapsed:.1f}s "
-          f"({frame_no / elapsed:.1f} FPS)." if elapsed else "\nBrak klatek.")
-    if confirmed_log:
-        print("Pojazdy uprzywilejowane:")
-        for tid, (first, best) in sorted(confirmed_log.items()):
-            print(f"  #{tid}: od klatki {first} ({first / fps:.1f}s), max pewność {best:.0%}")
-    else:
-        print("Nie wykryto pojazdów uprzywilejowanych.")
-
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Detekcja pojazdów uprzywilejowanych i ich świateł.")
     ap.add_argument("source", help="plik wideo (.mp4/.avi/.mov/.mkv) albo indeks kamery, np. 0")
     ap.add_argument("-o", "--output", type=Path, help="zapis podglądu do pliku .mp4")
     ap.add_argument("-d", "--device", default=config.OPENVINO_DEVICE,
-                    help="OpenVINO: AUTO / GPU / CPU / NPU (domyślnie z config.py)")
+                    help="OpenVINO: AUTO / GPU / CPU / NPU")
     ap.add_argument("-c", "--conf", type=float, default=None,
-                    help="próg detekcji aut; jawna wartość wyłącza tryb nocny")
+                    help="próg detekcji aut")
     ap.add_argument("--grid", type=int, nargs=2, default=list(config.GRID_SIZE),
                     metavar=("WIERSZE", "KOLUMNY"), help="siatka analizy świateł")
-    ap.add_argument("--json", type=Path, help="plik JSONL (domyślnie config.OUTPUT_JSON_PATH)")
+    ap.add_argument("--json", type=Path, help="plik JSONL")
     ap.add_argument("--no-json", action="store_true", help="bez zapisu JSON")
     ap.add_argument("--no-show", action="store_true", help="bez okna podglądu")
     ap.add_argument("--realtime", action="store_true", help="plik odtwarzany w tempie nagrania")

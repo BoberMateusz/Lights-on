@@ -52,8 +52,6 @@ def build_frame_json(frame_id: int, pipeline_vehicles: list) -> str:
 
 
 class SimpleIoUTracker:
-    """Stabilny tracker IoU z pamięcią i wygładzaniem ruchu."""
-
     def __init__(self, iou_threshold: float = config.TRACKER_IOU_MIN, max_missed: int = config.TRACKER_MAX_MISSED, alpha: float = config.TRACKER_ALPHA):
         self.iou_threshold = iou_threshold
         self.max_missed = max_missed
@@ -140,8 +138,6 @@ def ensure_openvino_model() -> Path:
 
 
 class VehicleDetector:
-    """Kompiluje model OpenVINO i detektuje obiekty na klatce."""
-
     def __init__(self, model_path: Path, device: str = config.OPENVINO_DEVICE, conf_threshold: float = config.BASE_CONF_THRESHOLD, iou_threshold: float = config.IOU_NMS_THRESHOLD):
         self.device = device
         self.conf_threshold = conf_threshold
@@ -263,8 +259,8 @@ class VehicleDetector:
 
         raw_detections: list[dict] = []
         for x1, y1, x2, y2, conf, cid in candidates:
-            # Filtr odcięcia dolnej strefy (dashcam)
-            if y2 > (orig_h * 0.85):
+            # Filtr dashcam (odrzuca auto tuż przed maską w dolnych 88% ekranu)
+            if y2 > (orig_h * 0.88):
                 continue
 
             raw_detections.append(

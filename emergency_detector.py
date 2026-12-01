@@ -1,10 +1,5 @@
 """
-Analizator świateł (bez pamięci): observe() - jedna klatka, assess() - ocena okna czasowego.
-Wersja zoptymalizowana:
-- Analiza wyłącznie górnej strefy pojazdu (dach / podszybie) odrzucająca światła stopu / hamowania.
-- Detekcja Core + Halo (rdzeń + aureola w przestrzeni HSV + YCrCb) dla przepalonych LED-ów.
-- Obsługa 3 kanałów: czerwony ('r'), niebieski ('b') oraz biały stroboskop ('w' - USA wig-wag).
-- Hybrydowa analiza czasowa: histereza cykli + energia zmienności AC/DC + widmo FFT.
+Analizator świateł (USA & EU): obsługa stroboskopów w grillu, reflektorach oraz na dachu.
 """
 import cv2
 import numpy as np
@@ -14,10 +9,10 @@ class LightBlinkDetector:
     def __init__(self, fps=30.0, window_seconds=1.5, grid=(6, 8),
                  v_min=145, s_min=55, red_h=14,
                  min_lit=0.015, min_amp=0.025, min_hz=1.0, max_hz=14.0,
-                 min_blob_area=3, min_depth=0.40,
-                 min_history_s=0.45, min_box_w=28,
+                 min_blob_area=3, min_depth=0.35,
+                 min_history_s=0.40, min_box_w=25,
                  p_red_only=0.72, p_single=0.65,
-                 top_margin=0.22, blue_h=(88, 138), min_cycles=2,
+                 top_margin=0.0, blue_h=(88, 138), min_cycles=2,
                  s_min_blue=45, v_min_blue=155,
                  p_blue_multi=0.84, tophat=18, tophat_k=0.28,
                  p_red_roof_multi=0.80, p_red_lower=0.50,
@@ -73,27 +68,23 @@ class LightBlinkDetector:
         ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         th_v = cv2.morphologyEx(V, cv2.MORPH_TOPHAT, ker)
 
-        bright_core = ((V >= 210) & (th_v >= self.tophat)).astype(np.uint8) * 255
+        bright_core = ((V >= 200) & (th_v >= self.tophat)).astype(np.uint8) * 255
         halo_zone = cv2.dilate(bright_core, self.kernel_halo)
 
         cr_diff = Cr.astype(np.int16) - 128
         cb_diff = Cb.astype(np.int16) - 128
 
-        red_halo = ((halo_zone > 0) & (cr_diff > 14) & (cr_diff > cb_diff + 6)).astype(np.uint8) * 255
-        blue_halo = ((halo_zone > 0) & (cb_diff > 14) & (cb_diff > cr_diff + 6)).astype(np.uint8) * 255
+        red_halo = ((halo_zone > 0) & (cr_diff > 12) & (cr_diff > cb_diff + 4)).astype(np.uint8) * 255
+        blue_halo = ((halo_zone > 0) & (cb_diff > 12) & (cb_diff > cr_diff + 4)).astype(np.uint8) * 255
 
         red = cv2.bitwise_or(red_hsv, red_halo)
         blue = cv2.bitwise_or(blue_hsv, blue_halo)
-
-        if self.tophat and cv2.countNonZero(blue):
-            blue_local = ((th_v >= max(10, self.tophat - 6)) | (blue_halo > 0)).astype(np.uint8) * 255
-            blue = cv2.bitwise_and(blue, blue_local)
 
         colored = cv2.bitwise_or(red, blue)
         colored_dilated = cv2.dilate(colored, self.kernel_close)
         white_strobe = (
             (bright_core > 0) &
-            (S <= 55) &
+            (S <= 60) &
             (colored_dilated == 0)
         ).astype(np.uint8) * 255
 
@@ -115,15 +106,6 @@ class LightBlinkDetector:
         return out
 
     @staticmethod
-    def _crop(frame, box):
-        H, W = frame.shape[:2]
-        if box is None:
-            return frame, (0, 0, W, H)
-        x1, y1, x2, y2 = map(int, box)
-        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(W, x2), min(H, y2)
-        return frame[y1:y2, x1:x2], (x1, y1, x2, y2)
-
-    @staticmethod
     def _neighborhood(S):
         P = np.pad(S, ((0, 0), (1, 1), (1, 1)))
         rows, cols = S.shape[1:]
@@ -141,7 +123,7 @@ class LightBlinkDetector:
         if amp < self.min_amp or amp / (hi + 1e-9) < self.min_depth:
             return 0.0
 
-        on_t, off_t = lo + 0.55 * amp, lo + 0.30 * amp
+        on_t, off_t = lo + 0.50 * amp, lo + 0.25 * amp
         state, rising = sig[0] > on_t, 0
         for v in sig[1:]:
             if not state and v > on_t:
@@ -155,7 +137,7 @@ class LightBlinkDetector:
 
         ac = sig - sig.mean()
         std_ac = float(np.std(ac))
-        if std_ac < 0.22 * amp:
+        if std_ac < 0.20 * amp:
             return 0.0
 
         windowed = ac * np.hanning(n)
@@ -172,22 +154,24 @@ class LightBlinkDetector:
         peak_power = float(valid_spec[peak_idx])
         mean_power = float(np.mean(valid_spec)) + 1e-9
 
-        if peak_power / mean_power >= 2.3:
+        if peak_power / mean_power >= 2.0:
             return float(valid_freqs[peak_idx])
 
         return 0.0
 
     def observe(self, frame, box):
+        """Analiza całą sylwetkę pojazdu (w tym grill, reflektory i dach)."""
         if box is not None and box[2] - box[0] < self.min_box_w:
             return None
 
         x1, y1, x2, y2 = map(int, box) if box is not None else (0, 0, frame.shape[1], frame.shape[0])
         bw, bh = x2 - x1, y2 - y1
 
+        # Analizujemy od góry do 85% wysokości auta (pomijamy tylko sam dół z kołami i odbiciami drogi)
         if box is not None:
-            roof_y2 = y1 + int(bh * 0.50)
-            crop = frame[y1:roof_y2, x1:x2]
-            analyzed_box = (x1, y1, x2, roof_y2)
+            scan_y2 = y1 + int(bh * 0.85)
+            crop = frame[y1:scan_y2, x1:x2]
+            analyzed_box = (x1, y1, x2, scan_y2)
         else:
             crop, analyzed_box = frame, (0, 0, frame.shape[1], frame.shape[0])
 
@@ -196,7 +180,8 @@ class LightBlinkDetector:
             return None
 
         red, blue, white = self.masks(crop)
-        blobs = [(x1 / bw, y1 / (bh * 0.50), x2 / bw, y2 / (bh * 0.50), key)
+        bh_scan = scan_y2 - y1
+        blobs = [(x1 / bw, y1 / bh_scan, x2 / bw, y2 / bh_scan, key)
                  for key, mask in (("r", red), ("b", blue), ("w", white))
                  if cv2.countNonZero(mask)
                  for x1, y1, x2, y2 in self._blobs(mask)]
@@ -220,15 +205,10 @@ class LightBlinkDetector:
         best = {"r": None, "b": None, "w": None}
         sigs_by_color = {"r": [], "b": [], "w": []}
 
-        roof_max_row = max(1, int(round(0.40 * rows)))
-
         for key, S in channels:
             N = self._neighborhood(S)
             amps = np.ptp(S, axis=0)
             for i, j in zip(*np.where(amps >= self.min_amp)):
-                if i > roof_max_row:
-                    continue
-
                 hz = self._blink_hz(S[:, i, j])
                 if (self.min_hz <= hz <= self.max_hz and
                         self.min_hz <= self._blink_hz(N[:, i, j]) <= self.max_hz):
@@ -240,29 +220,13 @@ class LightBlinkDetector:
         if not blink_cells:
             return 0.47, [], []
 
-        valid_flashing_cells = 0
-        for i, j, key, hz in blink_cells:
-            if key == 'r':
-                sig = R[:, i, j]
-            elif key == 'b':
-                sig = B[:, i, j]
-            else:
-                sig = W[:, i, j]
-
-            lo, hi = float(sig.min()), float(sig.max())
-            amp = hi - lo
-            if amp >= self.min_amp and (amp / (hi + 1e-9)) >= self.min_depth:
-                valid_flashing_cells += 1
-
-        if valid_flashing_cells == 0:
-            return 0.47, [], []
-
         blue_cells = sigs_by_color["b"]
         red_cells = sigs_by_color["r"]
         white_cells = sigs_by_color["w"]
 
+        # Sprawdzanie korelacji (wykrywanie przeciwfazy / wig-wags)
         min_corr = 0.0
-        color_pairs = [("r", "b"), ("r", "w"), ("b", "w")]
+        color_pairs = [("r", "b"), ("r", "w"), ("b", "w"), ("r", "r"), ("w", "w")]
         for c1, c2 in color_pairs:
             s1, s2 = best[c1], best[c2]
             if s1 is not None and s2 is not None and np.std(s1) > 0 and np.std(s2) > 0:
@@ -270,26 +234,16 @@ class LightBlinkDetector:
                 if c_val < min_corr:
                     min_corr = c_val
 
-        for c_key in ("b", "r"):
-            c_sigs = [s for _, _, s in sigs_by_color[c_key] if np.std(s) > 0]
-            if len(c_sigs) >= 2:
-                C = np.corrcoef(np.stack(c_sigs))
-                c_min = float(C[np.triu_indices(len(c_sigs), 1)].min())
-                if c_min < min_corr:
-                    min_corr = c_min
-
-        if min_corr < -0.25:
+        if min_corr < -0.20:
             p = self.p_counterphase
-        elif len(blue_cells) >= 2:
+        elif len(blue_cells) >= 2 or len(white_cells) >= 2:
             p = self.p_blue_multi
-        elif len(red_cells) >= 2 or (len(red_cells) >= 1 and len(white_cells) >= 1):
+        elif len(red_cells) >= 2:
             p = self.p_red_roof_multi
-        elif len(blue_cells) == 1:
-            p = self.p_single
+        elif len(blue_cells) == 1 or len(white_cells) >= 1:
+            p = self.p_white_strobe
         elif len(red_cells) == 1:
             p = self.p_red_only
-        elif len(white_cells) >= 1:
-            p = self.p_white_strobe
         else:
             p = self.p_red_lower
 
@@ -298,7 +252,7 @@ class LightBlinkDetector:
         lamps = []
 
         scale_bonus = 0.035 if bw < 70 else 0.0
-        max_center_shift = 0.075 + scale_bonus
+        max_center_shift = 0.08 + scale_bonus
 
         for i, j, key, hz in blink_cells:
             candidates = []
@@ -381,15 +335,8 @@ def draw_vehicle(frame, v, grid=None):
 
 
 class IouTracker:
-    """
-    Rygorystyczny tracker IoU zabezpieczony przed dziedziczeniem historii przez nowe auta.
-    Wyłącza buforowanie 'ghostów' dla alarmów, żeby nowe auto nie przejmowało starych stroboskopów.
-    """
-
-    def __init__(self, iou_min=0.3, max_missing=0, smooth=0.3):  # max_missing = 0 zabija ducha natychmiast!
-        self.iou_min = iou_min
-        self.max_missing = max_missing
-        self.smooth = smooth
+    def __init__(self, iou_min=0.3, max_missing=0, smooth=0.3):
+        self.iou_min, self.max_missing, self.smooth = iou_min, max_missing, smooth
         self.tracks = {}
         self.next_id = 1
 
@@ -417,15 +364,11 @@ class IouTracker:
             box = tuple(a * o + (1 - a) * n for o, n in zip(old, new))
             self.tracks[tid] = [box, 0]
             out[tid] = box
-
-        # Każdy nowy lub nienależący do ciągłości obiekt dostaje ŚWIEŻE ID i czystą historię
         for bi, b in enumerate(boxes):
             if bi not in used_b:
                 self.tracks[self.next_id] = [b, 0]
                 out[self.next_id] = b
                 self.next_id += 1
-
-        # Usuwamy stare tracki natychmiast, jeśli auto zniknęło lub klatka się nie zgadza
         for tid in list(self.tracks):
             if tid not in out:
                 self.tracks[tid][1] += 1
@@ -435,7 +378,7 @@ class IouTracker:
 
 
 def _own_car(x1, y1, x2, y2, W, H):
-    return y1 >= 0.75 * H or (y2 >= 0.93 * H and x2 - x1 >= 0.4 * W)
+    return y1 >= 0.78 * H or (y2 >= 0.93 * H and x2 - x1 >= 0.35 * W)
 
 
 def team_boxes(result, team, iou_tracker, frame_shape):
