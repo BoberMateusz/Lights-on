@@ -1,22 +1,3 @@
-"""
-main.py - jeden punkt wejścia do całego projektu detekcji pojazdów uprzywilejowanych.
-
-    YOLO26 (OpenVINO)  ->  tracker IoU  ->  analiza świateł (czerwone/niebieskie, Hz)
-                       ->  EmergencyPipeline (dowody log-odds + histereza)  ->  HUD + JSON
-
-Przykłady:
-    python main.py video/clip-01.mp4                       # podgląd, tempo "jak się da"
-    python main.py video/clip-01.mp4 --realtime            # podgląd w tempie nagrania
-    python main.py video/clip-01.mp4 --no-show -o wynik.mp4
-    python main.py 0                                       # kamera USB (indeks 0)
-    python main.py video/clip-01.mp4 -d CPU --grid 6 6
-
-Klawisze: q - wyjście, spacja - pauza, g - siatka komórek, m - maski kolorów.
-
-Wszystkie progi są w config.py. Ten plik niczego nie liczy sam - tylko spina
-VehicleDetector (detect_video.py), LightBlinkDetector (emergency_detector.py),
-EmergencyPipeline (pipeline.py) i json_exporter.py.
-"""
 import argparse
 import json
 import sys
@@ -34,9 +15,7 @@ from json_exporter import build_frame_json
 from pipeline import EmergencyPipeline
 
 
-# ----------------------------------------------------------------- budowanie
 def resolve_device(requested: str) -> str:
-    """AUTO -> GPU jeśli jest, inaczej CPU. Brakujące GPU/NPU -> CPU z komunikatem."""
     req = requested.upper()
     available = ov.Core().available_devices
     if req == "AUTO":
@@ -48,14 +27,12 @@ def resolve_device(requested: str) -> str:
 
 
 def build_detector(args):
-    """Detektor aut (YOLO26 na OpenVINO) z własnym trackerem."""
     conf = args.conf if args.conf is not None else config.BASE_CONF_THRESHOLD
     return VehicleDetector(ensure_openvino_model(), device=resolve_device(args.device),
                            conf_threshold=conf)
 
 
 def build_analyzer(fps: float, grid) -> LightBlinkDetector:
-    """Analizator świateł - wszystkie progi z config.py."""
     return LightBlinkDetector(
         fps=fps,
         window_seconds=config.WINDOW_SECONDS,
@@ -63,11 +40,18 @@ def build_analyzer(fps: float, grid) -> LightBlinkDetector:
         top_margin=config.TOP_MARGIN,
         min_box_w=config.MIN_BOX_WIDTH_PX,
         s_min=config.RED_HSV_LO1[1], v_min=config.RED_HSV_LO1[2],
+        red_h=config.RED_HSV_HI1[0],
         blue_h=config.BLUE_H_RANGE,
         s_min_blue=config.BLUE_S_MIN, v_min_blue=config.BLUE_V_MIN,
+        tophat=config.TOPHAT_THRESHOLD,
+        tophat_k=config.TOPHAT_KERNEL_RATIO,
         p_red_only=config.P_RED_ONLY,
+        p_red_roof_multi=config.P_RED_ROOF_MULTI,
+        p_red_lower=config.P_RED_LOWER,
         p_single=config.P_SINGLE_BLUE,
         p_blue_multi=config.P_BLUE_MULTI,
+        p_white_strobe=config.P_WHITE_STROBE,
+        p_counterphase=config.P_COUNTERPHASE,
     )
 
 
@@ -83,7 +67,6 @@ def build_pipeline(analyzer, fps: float) -> EmergencyPipeline:
 
 
 def open_source(source: str):
-    """Zwraca (cap, is_live). Kamera = same cyfry, inaczej plik wideo."""
     if source.isdigit():
         cap, live = cv2.VideoCapture(int(source)), True
     else:
@@ -97,7 +80,6 @@ def open_source(source: str):
     return cap, live
 
 
-# --------------------------------------------------------------------- rysunek
 def draw_hud(vis, device, fps_now, n_visible, emergency):
     h = vis.shape[0]
     cv2.rectangle(vis, (10, 10), (560, 44), (20, 20, 20), -1)
@@ -109,7 +91,6 @@ def draw_hud(vis, device, fps_now, n_visible, emergency):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
 
 
-# ------------------------------------------------------------------------ pętla
 def run(args) -> None:
     cap, live = open_source(args.source)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -118,8 +99,6 @@ def run(args) -> None:
     detector = build_detector(args)
     analyzer = build_analyzer(fps, grid)
     pipeline = build_pipeline(analyzer, fps)
-    # ID nadajemy własnym trackerem (niezależnie od klasy: YOLO często zmienia
-    # klasę vana car/bus/truck, co przy trackerze per-klasa gubiłoby historię migania)
     iou_tracker = IouTracker(max_missing=max(3, int(fps / 3)), smooth=0.3)
 
     writer = None
@@ -130,13 +109,13 @@ def run(args) -> None:
     json_file = None
     if not args.no_json and config.ENABLE_JSON_OUTPUT and config.SAVE_JSON_TO_FILE:
         json_path = args.json or config.OUTPUT_JSON_PATH
-        json_file = open(json_path, "w", encoding="utf-8", buffering=1)   # JSONL, 1 linia = 1 klatka
+        json_file = open(json_path, "w", encoding="utf-8", buffering=1)
 
-    night_mode_on = args.conf is None            # jawne -c wyłącza automatyczny tryb nocny
+    night_mode_on = args.conf is None
     base_conf = detector.conf_threshold
     paused, show_grid, show_masks = False, False, False
     frame_no, prev_confirmed = 0, set()
-    confirmed_log = {}                           # track_id -> (pierwsza klatka, max pewność)
+    confirmed_log = {}
     t_start, t_prev, smooth_fps = None, None, 0.0
 
     print(f"Źródło: {args.source} ({fps:.1f} FPS, {'kamera' if live else 'plik'}) | "
@@ -150,27 +129,22 @@ def run(args) -> None:
             if t_start is None:
                 t_start = t_prev = now
 
-            # kamera nie czeka na nas: jeśli nie nadążamy, uzupełniamy historię
-            # świateł powtórzonym pomiarem, żeby oś czasu (a więc Hz) została prawdziwa
             if live:
                 gap = int((now - t_start) * fps) - pipeline.frame_idx
                 if gap >= 1:
                     pipeline.hold(min(gap, int(fps)))
 
-            # tryb nocny: niższy próg detekcji, gdy klatka jest ciemna (sprawdzane co 15 kl.)
             if night_mode_on and frame_no % 15 == 0:
                 gray = cv2.cvtColor(cv2.resize(frame, (64, 36)), cv2.COLOR_BGR2GRAY)
                 night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
-            # 1) auta  2) boxy bez duchów i bez maski własnego auta  3) światła + decyzja
             _, stats, _ = detector.process_frame(frame)
             boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
             vehicles = pipeline.process(frame, list(boxes.items()))
             visible = [v for v in vehicles if v.last_seen == pipeline.frame_idx - 1]
             confirmed = [v for v in visible if v.state == "CONFIRMED"]
 
-            # zdarzenia w konsoli (nie każda klatka)
             ids = {v.track_id for v in confirmed}
             for v in confirmed:
                 first, best = confirmed_log.get(v.track_id, (frame_no, 0.0))
@@ -187,7 +161,6 @@ def run(args) -> None:
                                      separators=(",", ":"))
                 json_file.write(compact + "\n")
 
-            # rysowanie tylko gdy komuś potrzebne
             if writer is not None or not args.no_show:
                 vis = frame.copy()
                 for v in visible:
@@ -202,9 +175,11 @@ def run(args) -> None:
                 if not args.no_show:
                     cv2.imshow("Emergency vehicle detector", vis)
                     if show_masks:
-                        red, blue = analyzer.masks(frame)
+                        red, blue, white = analyzer.masks(frame)
                         m = np.zeros_like(frame)
-                        m[red > 0], m[blue > 0] = (0, 0, 255), (255, 0, 0)
+                        m[red > 0] = (0, 0, 255)
+                        m[blue > 0] = (255, 0, 0)
+                        m[white > 0] = (255, 255, 255)
                         cv2.imshow("maski", m)
                     key = cv2.waitKey(0 if paused else 1) & 0xFF
                     if key == ord("q"):
@@ -218,7 +193,6 @@ def run(args) -> None:
                         if not show_masks:
                             cv2.destroyWindow("maski")
 
-            # plik w tempie nagrania (kamera i tak jest w swoim tempie)
             if args.realtime and not live:
                 time.sleep(max(0.0, t_start + (frame_no + 1) / fps - time.perf_counter()))
 
