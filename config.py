@@ -16,7 +16,7 @@ TARGET_CLASSES = {2, 3, 5, 7}
 # =========================================================================
 # 2. CONFIDENCE & DETECTION THRESHOLDS
 # =========================================================================
-BASE_CONF_THRESHOLD = 0.25                       # Domyślny próg pewności detekcji
+BASE_CONF_THRESHOLD = 0.45                       # Domyślny próg pewności detekcji
 NIGHT_CONF_THRESHOLD = 0.12                      # Obniżony próg pewności w nocy
 NIGHT_BRIGHTNESS_LIMIT = 75.0                    # Średnia jasność klatki (0-255) aktywująca tryb nocny
 IOU_NMS_THRESHOLD = 0.45                         # Próg IoU dla NMS
@@ -73,11 +73,11 @@ P_NO_BLINK = 0.47                                # Brak rozpoznanego wzorca miga
 # =========================================================================
 # 5. PIPELINE HYSTERESIS & EVIDENCE (EmergencyPipeline)
 # =========================================================================
-DECAY_RATE = 0.99                                # Szybkość wygasania dowodów log-odds po każdej klatce
+DECAY_RATE = 0.95                                # Szybciej gasną dowody, jeśli sygnał zaniknie
 EVIDENCE_MIN = -3.0                              # Dolny limit skumulowanych dowodów
 EVIDENCE_MAX = 6.0                               # Górny limit skumulowanych dowodów
-CONFIRMED_ON_THRESHOLD = 2.6                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
-CONFIRMED_OFF_THRESHOLD = 1.0                    # Próg wyjścia ze stanu CONFIRMED
+CONFIRMED_ON_THRESHOLD = 4.8                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
+CONFIRMED_OFF_THRESHOLD = 2.0                    # Próg wyjścia ze stanu CONFIRMED
 PRIOR_EMERGENCY_PROB = 0.05                      # Aprioryczne prawdopodobieństwo (5%)
 ASSESS_EVERY_N_FRAMES = 3                        # Ocena wzorca migania co N-tą klatkę
 

@@ -246,7 +246,7 @@ class LightBlinkDetector:
         if not blink_cells:
             return 0.47, [], []
 
-        # --- DODATKOWY FILTR: Wymóg faktycznego pulsowania (odrzuca hamowanie / światła stop) ---
+        # --- FILTR 1: Wymóg faktycznego pulsowania (odrzuca stałe światło / hamowanie) ---
         valid_flashing_cells = 0
         for i, j, key, hz in blink_cells:
             if key == 'r':
@@ -258,13 +258,32 @@ class LightBlinkDetector:
 
             lo, hi = float(sig.min()), float(sig.max())
             amp = hi - lo
-            # Światło stopu świeci jednostajnie; kogut musi wyraźnie przygasać
             if amp >= self.min_amp and (amp / (hi + 1e-9)) >= self.min_depth:
                 valid_flashing_cells += 1
 
         if valid_flashing_cells == 0:
             return 0.47, [], []
-        # -------------------------------------------------------------------------------------
+
+        # --- FILTR 2: BEZWZGLĘDNY FILTR ANTY-FAŁSZOWY (Anty-stop / Tył pojazdu) ---
+        # W Europie pojazdy uprzywilejowane mają niebieskie sygnały lub stroboskopy.
+        # Jeśli widzimy TYLKO czerwone światła z góry (bez niebieskiego 'b' i bez białego stroboskopu 'w'),
+        # a auto jedzie przed nami (pokazuje tył), to są to zwykłe światła stopu / pozycyjne!
+        roof_limit = max(1, int(round(0.55 * rows)))
+        blue_cells = sigs_by_color["b"]
+        red_cells = sigs_by_color["r"]
+        white_cells = sigs_by_color["w"]
+
+        red_roof_cells = [(i, j, s) for i, j, s in red_cells if i < roof_limit]
+        white_roof_cells = [(i, j, s) for i, j, s in white_cells if i < roof_limit]
+
+        has_blue = len(blue_cells) > 0
+        has_white = len(white_roof_cells) > 0
+        has_red_roof = len(red_roof_cells) > 0
+
+        if not has_blue and not has_white and has_red_roof:
+            # Same czerwone światła z tyłu auta w EU = fałszywy alarm (hamulec)
+            return 0.47, [], []
+        # -----------------------------------------------------------------------
 
         min_corr = 0.0
         color_pairs = [("r", "b"), ("r", "w"), ("b", "w")]
@@ -282,14 +301,6 @@ class LightBlinkDetector:
                 c_min = float(C[np.triu_indices(len(c_sigs), 1)].min())
                 if c_min < min_corr:
                     min_corr = c_min
-
-        roof_limit = max(1, int(round(0.55 * rows)))
-        blue_cells = sigs_by_color["b"]
-        red_cells = sigs_by_color["r"]
-        white_cells = sigs_by_color["w"]
-
-        red_roof_cells = [(i, j, s) for i, j, s in red_cells if i < roof_limit]
-        white_roof_cells = [(i, j, s) for i, j, s in white_cells if i < roof_limit]
 
         if min_corr < -0.25:
             p = self.p_counterphase
@@ -351,7 +362,7 @@ class LightBlinkDetector:
             lx1 = min(b[0] for b in selected)
             ly1 = min(b[1] for b in selected)
             lx2 = max(b[2] for b in selected)
-            ly2 = max(b[2] for b in selected)  # (tutaj zachowano oryginalną logikę współrzędnych max/min)
+            ly2 = max(b[3] for b in selected)
 
             lamps.append((
                 int(x1 + lx1 * bw),
