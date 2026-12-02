@@ -1,6 +1,6 @@
 """
 dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
-z własnym dekodowaniem tensora YOLO26, analizą świateł i podglądem HUD (kolory 1:1 jak w cv2).
+z własnym dekodowaniem tensora YOLO26, analizą świateł, licznikiem straconych klatek i HUD.
 """
 import argparse
 import json
@@ -18,7 +18,7 @@ from gi.repository import GLib, Gst  # type: ignore[import-not-found]  # noqa: E
 import gstgva  # type: ignore[import-not-found]  # noqa: E402
 
 import config
-from analytics import ALLOWED_CLASSES, TrafficAnalytics
+from analytics import TrafficAnalytics
 from detect_video import ALLOWED_VIDEO_EXTENSIONS, ensure_openvino_model
 from emergency_detector import IouTracker, LightBlinkDetector, draw_vehicle, _own_car
 from json_exporter import build_frame_json
@@ -152,6 +152,8 @@ class DLStreamerEmergencyApp:
         self.fps = 30.0
 
         self.frame_no = 0
+        self.dropped_frames = 0
+        self.prev_pts: int | None = None
         self.prev_confirmed: set[int] = set()
         self.confirmed_log: dict[int, tuple[int, float]] = {}
         self.t_start: float | None = None
@@ -174,8 +176,12 @@ class DLStreamerEmergencyApp:
                 )
             src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
+        # W trybie realtime dodajemy queue leaky=downstream, aby NPU nie blokował zegara i pomijał spóźnione klatki
+        rt_queue = "queue max-size-buffers=1 leaky=downstream ! " if realtime else ""
+
         pipeline_str = (
             f"{src_elem} ! "
+            f"{rt_queue}"
             f"gvainference name=infer model={resolved_model} device={self.device} ! "
             f"fakesink sync={'true' if realtime else 'false'}"
         )
@@ -238,7 +244,6 @@ class DLStreamerEmergencyApp:
         if not self.no_show:
             disp_w = max(W, DISPLAY_WIDTH)
             disp_h = max(H, DISPLAY_HEIGHT)
-            # RGBA gwarantuje identyczne kolory jak w cv2 bez zamiany kanałów R/B przez ximagesink
             disp_str = (
                 f"appsrc name=disp_src is-live=true format=time "
                 f"caps=video/x-raw,format=RGBA,width={W},height={H},framerate={fps_n}/{fps_d} ! "
@@ -251,9 +256,10 @@ class DLStreamerEmergencyApp:
 
     def _draw_hud(self, frame: np.ndarray, n_visible: int, emergency: bool) -> None:
         h = frame.shape[0]
+        drop_info = f" | Stracone: {self.dropped_frames}" if self.realtime else ""
         hud_text = (
             f"Backend: DLStreamer | Device: {self.device} | "
-            f"FPS: {self.smooth_fps:.1f} | Pojazdy: {n_visible}"
+            f"FPS: {self.smooth_fps:.1f} | Pojazdy: {n_visible}{drop_info}"
         )
         (tw, _), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         cv2.rectangle(frame, (10, 10), (26 + tw, 44), (20, 20, 20), -1)
@@ -288,6 +294,16 @@ class DLStreamerEmergencyApp:
         _, W = struct.get_int("width")
         _, H = struct.get_int("height")
         self._init_logic_from_caps(caps, W, H)
+
+        # Wykrywanie pominiętych/straconych klatek na podstawie PTS z GStreamera
+        pts = buffer.pts
+        if pts != Gst.CLOCK_TIME_NONE:
+            if self.prev_pts is not None and pts > self.prev_pts:
+                frame_period_ns = 1e9 / max(1.0, self.fps)
+                gap_frames = round((pts - self.prev_pts) / frame_period_ns) - 1
+                if gap_frames > 0:
+                    self.dropped_frames += int(gap_frames)
+            self.prev_pts = pts
 
         gva_frame = gstgva.VideoFrame(buffer, caps)
 
@@ -354,7 +370,6 @@ class DLStreamerEmergencyApp:
 
             if self.writer is not None or self.appsrc is not None:
                 vis = np.ascontiguousarray(frame.copy())
-                # Rysujemy WYŁĄCZNIE potwierdzone pojazdy uprzywilejowane (czerwone ramki)
                 for v in confirmed:
                     draw_vehicle(vis, v, None)
                 self._draw_hud(vis, len(visible), bool(confirmed))
@@ -415,9 +430,10 @@ class DLStreamerEmergencyApp:
 
         elapsed = (time.perf_counter() - self.t_start) if self.t_start else 0.0
         if elapsed and self.frame_no > 0:
+            drop_summary = f", stracone klatki: {self.dropped_frames}" if self.realtime else ""
             print(
                 f"\n[DL Streamer] Przetworzono {self.frame_no} klatek w {elapsed:.1f}s "
-                f"({self.frame_no / elapsed:.1f} FPS)."
+                f"({self.frame_no / elapsed:.1f} FPS{drop_summary})."
             )
         else:
             print("\nBrak klatek.")
