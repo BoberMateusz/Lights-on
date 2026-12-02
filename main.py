@@ -29,9 +29,10 @@ import openvino as ov
 
 import config
 from detect_video import ALLOWED_VIDEO_EXTENSIONS, VehicleDetector, ensure_openvino_model
-from emergency_detector import IouTracker, LightBlinkDetector, draw_vehicle, team_boxes
+from emergency_detector import (IouTracker, LightBlinkDetector, analyzer_from_config,
+                                draw_vehicle, team_boxes)
 from json_exporter import build_frame_json
-from pipeline import EmergencyPipeline
+from pipeline import EmergencyPipeline, pipeline_from_config
 
 
 # ----------------------------------------------------------------- budowanie
@@ -55,31 +56,12 @@ def build_detector(args):
 
 
 def build_analyzer(fps: float, grid) -> LightBlinkDetector:
-    """Analizator świateł - wszystkie progi z config.py."""
-    return LightBlinkDetector(
-        fps=fps,
-        window_seconds=config.WINDOW_SECONDS,
-        grid=grid,
-        top_margin=config.TOP_MARGIN,
-        min_box_w=config.MIN_BOX_WIDTH_PX,
-        s_min=config.RED_HSV_LO1[1], v_min=config.RED_HSV_LO1[2],
-        blue_h=config.BLUE_H_RANGE,
-        s_min_blue=config.BLUE_S_MIN, v_min_blue=config.BLUE_V_MIN,
-        p_red_only=config.P_RED_ONLY,
-        p_single=config.P_SINGLE_BLUE,
-        p_blue_multi=config.P_BLUE_MULTI,
-    )
+    """Light analyzer - every threshold comes from config.py."""
+    return analyzer_from_config(config, fps, grid)
 
 
 def build_pipeline(analyzer, fps: float) -> EmergencyPipeline:
-    return EmergencyPipeline(
-        analyzer=analyzer, fps=fps,
-        decay=config.DECAY_RATE,
-        l_min=config.EVIDENCE_MIN, l_max=config.EVIDENCE_MAX,
-        on_thr=config.CONFIRMED_ON_THRESHOLD, off_thr=config.CONFIRMED_OFF_THRESHOLD,
-        assess_every=config.ASSESS_EVERY_N_FRAMES,
-        prior=config.PRIOR_EMERGENCY_PROB,
-    )
+    return pipeline_from_config(config, analyzer, fps)
 
 
 def open_source(source: str):
@@ -128,7 +110,7 @@ def run(args) -> None:
     pipeline = build_pipeline(analyzer, fps)
     # ID nadajemy własnym trackerem (niezależnie od klasy: YOLO często zmienia
     # klasę vana car/bus/truck, co przy trackerze per-klasa gubiłoby historię migania)
-    iou_tracker = IouTracker(max_missing=max(3, int(fps / 3)), smooth=0.3)
+    iou_tracker = IouTracker(iou_min=0.2, max_missing=config.TRACK_MAX_MISSING_FRAMES, smooth=0.3)
 
     writer = None
     if args.output:
@@ -140,6 +122,7 @@ def run(args) -> None:
         json_path = args.json or config.OUTPUT_JSON_PATH
         json_file = open(json_path, "w", encoding="utf-8", buffering=1)   # JSONL, 1 linia = 1 klatka
 
+    pace = args.realtime or live                 # only then is playback paced to the video clock
     night_mode_on = args.conf is None            # jawne -c wyłącza automatyczny tryb nocny
     base_conf = detector.conf_threshold
     paused, show_grid, show_masks = False, False, False
@@ -151,29 +134,24 @@ def run(args) -> None:
           f"urządzenie: {detector.device} | siatka: {grid}")
     try:
         while True:
-            # 1. Skip frames if computation fell behind wall-clock time
-            if t_start is not None and not paused:
+            # 1. Drop frames only for live sources (or when --drop-frames is given).
+            #    For a video file every frame is processed, so no information is lost.
+            if pace and (live or args.drop_frames) and t_start is not None and not paused:
                 expected_frame = int((time.perf_counter() - t_start) * fps)
                 skip = max(0, expected_frame - frame_no)
                 if skip > 0:
-                    actual_skip = 0
-                    end_of_video = False
-                    if live:
-                        actual_skip = skip
-                    else:
-                        for _ in range(skip):
-                            if not cap.grab():
-                                end_of_video = True
-                                break
-                            actual_skip += 1
-                    if actual_skip > 0:
-                        skipped_frames += actual_skip
-                        pipeline.hold(actual_skip)
-                        frame_no += actual_skip
+                    done, end_of_video = 0, False
+                    for _ in range(skip):
+                        if not live and not cap.grab():
+                            end_of_video = True
+                            break
+                        done += 1
+                    if done > 0:
+                        skipped_frames += done
+                        pipeline.hold(done)          # keep the blink time axis accurate
+                        frame_no += done
                     if end_of_video:
                         break
-                    pipeline.hold(skip)  # keep blink Hz time-axis accurate
-                    frame_no += skip
 
             ok, frame = cap.read()
             if not ok:
@@ -238,13 +216,13 @@ def run(args) -> None:
                 if not args.no_show:
                     cv2.imshow("Emergency vehicle detector", vis)
                     if show_masks:
-                        red, blue = analyzer.masks(frame)
+                        red, blue, white = analyzer.masks(frame)
                         m = np.zeros_like(frame)
-                        m[red > 0], m[blue > 0] = (0, 0, 255), (255, 0, 0)
+                        m[red > 0], m[blue > 0], m[white > 0] = (0, 0, 255), (255, 0, 0), (255, 255, 255)
                         cv2.imshow("maski", m)
 
                     # Czekaj w waitKey dokładnie tyle, ile zostało do kolejnej klatki
-                    wait_ms = max(1, int((target_time - time.perf_counter()) * 1000))
+                    wait_ms = max(1, int((target_time - time.perf_counter()) * 1000)) if pace else 1
                     key = cv2.waitKey(0 if paused else wait_ms) & 0xFF
                     if key == ord("q"):
                         break
@@ -260,7 +238,7 @@ def run(args) -> None:
             if paused:
                 # Przesuń zegar podczas pauzy, żeby po wznowieniu nie pominąć klatek
                 t_start = time.perf_counter() - (frame_no + 1) / fps
-            elif args.no_show:
+            elif args.no_show and pace:
                 # Tryb bez okna: śpij do czasu kolejnej klatki
                 time.sleep(max(0.0, target_time - time.perf_counter()))
 
@@ -305,6 +283,8 @@ def parse_args(argv=None):
     ap.add_argument("--no-json", action="store_true", help="bez zapisu JSON")
     ap.add_argument("--no-show", action="store_true", help="bez okna podglądu")
     ap.add_argument("--realtime", action="store_true", help="plik odtwarzany w tempie nagrania")
+    ap.add_argument("--drop-frames", action="store_true",
+                    help="with --realtime on a file: drop frames when too slow (default: process every frame)")
     ap.add_argument("--max-frames", type=int, default=0, help="zatrzymaj po N klatkach")
     return ap.parse_args(argv)
 
