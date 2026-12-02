@@ -79,6 +79,7 @@ MAX_DUTY = 0.90                                  # above = steady light (brake l
 SPECTRAL_SHARE = 0.50                            # Share of band power the FFT peak must hold (noise rejection)
 COUNTERPHASE_CORR = -0.35                        # Correlation of red vs blue regarded as counter-phase
 MIN_LAMP_OBS = 6                                 # Frames the lamp blob must be seen at one place: main false-positive filter (max ~8)
+CORE_V_MIN = 240                                 # A lamp needs a blown-out core (peak V); rejects reflections on neighbouring cars
 UPSCALE_MIN_W = 96                               # Crops narrower than this (px) are upscaled (distant vehicles)
 SMALL_BOX_W = 70                                 # Boxes narrower than this get the relaxed single-lamp rule
 P_BLUE_SMALL = 0.78                              # Single blinking blue cell on a distant vehicle

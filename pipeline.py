@@ -79,6 +79,13 @@ def _inside(pt, b):
     return b is not None and b[0] <= pt[0] <= b[2] and b[1] <= pt[1] <= b[3]
 
 
+def _adjacent(a, b):
+    """True when two vehicle boxes touch / nearly touch side by side."""
+    gap_x = max(a[0] - b[2], b[0] - a[2])
+    overlap_y = min(a[3], b[3]) - max(a[1], b[1])
+    return gap_x <= 0.25 * min(a[2] - a[0], b[2] - b[0]) and overlap_y > 0
+
+
 class EmergencyPipeline:
     def __init__(self, analyzer, fps=30.0, decay=0.97, l_min=-3.0, l_max=6.0,
                  on_thr=1.8, off_thr=0.7, max_missing_s=0.6, assess_every=2, prior=0.05, confirm_min_s=0.8):
@@ -158,6 +165,21 @@ class EmergencyPipeline:
                     v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
 
             v.lamps = keep
+
+        # Glow / reflection of a strong flasher on an ADJACENT vehicle (e.g. an ambulance
+        # lighting up the car next to it): that car only gets a weak, borrowed signal.
+        # Keep the evidence on the vehicle that really owns the lamps.
+        for item in scored:
+            v = item[0]
+            if not v.lamps:
+                continue
+            for o, _ in scored:
+                if (o is not v and len(o.lamps) >= 3 * len(v.lamps)
+                        and _adjacent(v.box, o.box)):
+                    item[1] = self.an.p_no_blink
+                    v.lamps, v.blink_cells = [], []
+                    v.consecutive_valid_frames = max(0, v.consecutive_valid_frames - 1)
+                    break
 
         k = self.assess_every
         min_required_frames = self.min_required

@@ -28,7 +28,7 @@ class LightBlinkDetector:
                  p_blue_small=0.78, p_no_blink=0.40,
                  roof_ratio=0.38, upscale_min_w=96, small_box_w=70,
                  min_duty=0.10, max_duty=0.90, spectral_share=0.5,
-                 counterphase_corr=-0.35, min_lamp_obs=3):
+                 counterphase_corr=-0.35, min_lamp_obs=3, core_v_min=240):
         self.fps = fps
         self.buffer_size = max(4, int(fps * window_seconds))
         self.grid = grid
@@ -65,6 +65,7 @@ class LightBlinkDetector:
         self.spectral_share = spectral_share
         self.counterphase_corr = counterphase_corr
         self.min_lamp_obs = min_lamp_obs
+        self.core_v_min = core_v_min
 
         self.kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         self.kernel_halo = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -117,14 +118,18 @@ class LightBlinkDetector:
         return cv2.resize((mask > 0).astype(np.float32), (cols, rows),
                           interpolation=cv2.INTER_AREA)
 
-    def _blobs(self, mask, min_area):
+    def _blobs(self, mask, min_area, v_chan):
+        """Light blobs of a mask: (x1, y1, x2, y2, core) where core = peak brightness (V)
+        inside the blob. A real LED lamp has a blown-out core (V ~ 255); reflections of
+        the flashes on car bodies and windows are dimmer."""
         closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.kernel_close)
         n, _, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
         out = []
         for k in range(1, n):
             x, y, w, h, area = stats[k]
             if area >= min_area:
-                out.append((int(x), int(y), int(x + w), int(y + h)))
+                core = float(v_chan[y:y + h, x:x + w].max())
+                out.append((int(x), int(y), int(x + w), int(y + h), core))
         return out
 
     @staticmethod
@@ -215,10 +220,11 @@ class LightBlinkDetector:
         red, blue, white = self.masks(crop)
         ch, cw = crop.shape[:2]
         min_area = max(self.min_blob_area, int(self.min_blob_area * scale * scale))
-        blobs = [(bx1 / cw, by1 / ch, bx2 / cw, by2 / ch, key)
+        v_chan = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[:, :, 2]
+        blobs = [(bx1 / cw, by1 / ch, bx2 / cw, by2 / ch, key, core)
                  for key, mask in (("r", red), ("b", blue), ("w", white))
                  if cv2.countNonZero(mask)
-                 for bx1, by1, bx2, by2 in self._blobs(mask, min_area)]
+                 for bx1, by1, bx2, by2, core in self._blobs(mask, min_area, v_chan)]
         return {"r": self._cells(red), "b": self._cells(blue), "w": self._cells(white),
                 "blobs": blobs, "box": analyzed_box}
 
@@ -322,6 +328,9 @@ class LightBlinkDetector:
                 continue
 
             selected = [item[1] for item in best_group]
+            # Reflections / glow on neighbouring cars have no blown-out core: not a lamp.
+            if float(np.median([b[5] for b in selected])) < self.core_v_min:
+                continue
             lx1 = min(b[0] for b in selected)
             ly1 = min(b[1] for b in selected)
             lx2 = max(b[2] for b in selected)
@@ -362,7 +371,7 @@ def analyzer_from_config(cfg, fps, grid):
         p_red_only=cfg.P_RED_ONLY, p_red_roof_multi=cfg.P_RED_ROOF_MULTI,
         p_red_lower=cfg.P_RED_LOWER, p_single=cfg.P_SINGLE_BLUE,
         p_blue_multi=cfg.P_BLUE_MULTI, p_white_strobe=cfg.P_WHITE_STROBE,
-        p_counterphase=cfg.P_COUNTERPHASE,
+        p_counterphase=cfg.P_COUNTERPHASE, core_v_min=cfg.CORE_V_MIN,
     )
 
 
