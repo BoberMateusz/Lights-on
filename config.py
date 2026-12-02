@@ -37,7 +37,7 @@ WINDOW_SECONDS = 1.5                             # Nieco krótsze okno = szybsza
 GRID_SIZE = (4, 6)                               # Lżejsza siatka (mniej obliczeń, szybciej)
 TOP_MARGIN = 0.15                                # Margines nad autem
 ROOF_ONLY_ANALYSIS = True                        # ANALIZUJEMY TYLKO GÓRNĄ CZĘŚĆ AUTA (odcina stop/hamulec na dole!)
-ROOF_HEIGHT_RATIO = 0.38                         # Górne 45% wysokości auta to strefa kogutów/belek
+ROOF_HEIGHT_RATIO = 0.30                         # Górne 30% wysokości auta to strefa kogutów/belek
 
 MIN_BOX_WIDTH_PX = 14                            # Pomijamy mikroskopijne auta z daleka
 MIN_DEPTH = 0.55                                 # WYMAGANA GŁĘBOKOŚĆ MIGANIA: światło stopu świeci ciągle (~0.1), kogut musi przygasać!
@@ -95,8 +95,8 @@ TRACK_MAX_MISSING_FRAMES = 8                     # Keep the track ID alive acros
 DECAY_RATE = 0.93                               # Szybciej gasną dowody, jeśli sygnał zaniknie
 EVIDENCE_MIN = -3.0                              # Dolny limit skumulowanych dowodów
 EVIDENCE_MAX = 6.0                               # Górny limit skumulowanych dowodów
-CONFIRMED_ON_THRESHOLD = 5.2                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
-CONFIRMED_OFF_THRESHOLD = 2.2                    # Próg wyjścia ze stanu CONFIRMED
+CONFIRMED_ON_THRESHOLD = 4.8                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
+CONFIRMED_OFF_THRESHOLD = 0.7                    # Próg wyjścia ze stanu CONFIRMED
 PRIOR_EMERGENCY_PROB = 0.05                      # Aprioryczne prawdopodobieństwo (5%)
 ASSESS_EVERY_N_FRAMES = 3                        # Ocena wzorca migania co N-tą klatkę
 

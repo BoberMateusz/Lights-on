@@ -165,9 +165,10 @@ class EmergencyPipeline:
         for v, p in scored:
             v.last_p = p
 
-            # Until the streak is long enough, only negative evidence may accumulate
+            # Positive evidence starts accumulating once half of the required streak
+            # is reached (rejects one-off noise, but avoids paying the latency twice).
             effective_p = p
-            if v.consecutive_valid_frames < min_required_frames:
+            if v.consecutive_valid_frames < min_required_frames // 2:
                 effective_p = min(p, 0.5)
 
             v.evidence = float(np.clip(
