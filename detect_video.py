@@ -37,13 +37,11 @@ def build_frame_json(frame_id: int, pipeline_vehicles: list) -> str:
     - Obiekty lądują w 'vehicles' TYLKO wtedy, gdy są potwierdzonymi pojazdami uprzywilejowanymi.
     - Gdy emergency_active to False, 'vehicles' zwraca pustą tablicę [].
     """
-    # Filtrujemy tylko pojazdy w stanie CONFIRMED (naprawdę uprzywilejowane)
     confirmed_vehicles = [v for v in pipeline_vehicles if v.state == "CONFIRMED"]
     emergency_active = len(confirmed_vehicles) > 0
 
     vehicles_output = []
 
-    # Jeśli wykryto pojazd uprzywilejowany, formatujemy wpisy
     if emergency_active:
         for v in confirmed_vehicles:
             vehicles_output.append({
@@ -313,7 +311,6 @@ def main():
     model_path = ensure_openvino_model()
     detector = VehicleDetector(model_path=model_path, device=args.device, conf_threshold=args.conf)
 
-    # Inicjalizacja EmergencyPipeline z analizatorem stroboskopu (jeśli jest dostępny)
     try:
         from emergency_detector import LightBlinkDetector
         analyzer = LightBlinkDetector(fps=fps, window_seconds=config.WINDOW_SECONDS, grid=config.GRID_SIZE)
@@ -341,6 +338,10 @@ def main():
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(str(args.output), fourcc, fps, (w, h))
 
+    json_file = None
+    if config.ENABLE_JSON_OUTPUT and config.SAVE_JSON_TO_FILE:
+        json_file = open(config.OUTPUT_JSON_PATH, "w", encoding="utf-8", buffering=1)
+
     prev_time = time.perf_counter()
     smooth_fps = 0.0
     frame_idx = 0
@@ -362,10 +363,8 @@ def main():
                 json_str = build_frame_json(frame_idx, processed_vehicles)
                 print(json_str)
 
-                if config.SAVE_JSON_TO_FILE:
-                    mode = "w" if frame_idx == 0 else "a"
-                    with open(config.OUTPUT_JSON_PATH, mode, encoding="utf-8") as f:
-                        f.write(json_str + "\n")
+                if json_file is not None:
+                    json_file.write(json_str + "\n")
 
             # --- RYSOWANIE RAMKI ORAZ HUD ---
             for v in processed_vehicles:
@@ -401,6 +400,8 @@ def main():
         cap.release()
         if writer is not None:
             writer.release()
+        if json_file is not None:
+            json_file.close()
         cv2.destroyAllWindows()
 
 
