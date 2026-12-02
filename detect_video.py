@@ -142,7 +142,7 @@ def ensure_openvino_model() -> Path:
     from ultralytics import YOLO
 
     model = YOLO(config.MODEL_NAME)
-    model.export(format="openvino", imgsz=list(config.INPUT_SIZE), half=True)
+    model.export(format="openvino", imgsz=config.INPUT_SIZE[0], half=True)
     return config.MODEL_XML
 
 
@@ -165,11 +165,6 @@ class VehicleDetector:
 
         print(f"Kompilacja modelu na urządzeniu: {self.device}...")
         model = core.read_model(model=str(model_path))
-        # Use the real input size of the loaded model instead of trusting config.INPUT_SIZE
-        in_shape = model.input(0).partial_shape
-        if in_shape[2].is_static and in_shape[3].is_static:
-            self.input_size = (in_shape[2].get_length(), in_shape[3].get_length())
-            print(f"Model input size: {self.input_size[1]}x{self.input_size[0]}")
         self.compiled_model = core.compile_model(model=model, device_name=self.device)
         self.infer_request = self.compiled_model.create_infer_request()
         self.output_layer = self.compiled_model.output(0)
@@ -257,7 +252,7 @@ class VehicleDetector:
                 conf = float(score)
 
                 x1 = int(max(0, round((float(cx) - float(bw) / 2.0 - left) / scale)))
-                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
+                y1 = int(max(0, round((float(cy) - float(bh) / 2.0 - pad_y) / scale))) if 'pad_y' in locals() else int(max(0, round((float(cy) - float(bh) / 2.0 - top) / scale)))
                 x2 = int(min(orig_w, round((float(cx) + float(bw) / 2.0 - left) / scale)))
                 y2 = int(min(orig_h, round((float(cy) + float(bh) / 2.0 - top) / scale)))
 

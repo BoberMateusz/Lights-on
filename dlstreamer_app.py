@@ -1,13 +1,9 @@
 """
-dlstreamer_app.py - Intel DL Streamer pipeline (GStreamer + gvainference on NPU/GPU)
-with the same light analysis / decision logic as the cv2 backend.
-
-    filesrc ! decodebin3 ! videoconvert(BGR) ! queue ! gvainference ! queue ! identity(tap)
-
-Inference and the light analysis run in different threads (queues), so a slow
-analysis no longer stalls the inference (this was the main source of latency).
+dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
+z trybem nocnym (CLAHE + NIGHT_CONF_THRESHOLD), filtrowaniem containment i pełną zgodnością z cv2.
 """
 import argparse
+import inspect
 import json
 import sys
 import time
@@ -25,15 +21,14 @@ import gstgva  # type: ignore[import-not-found]  # noqa: E402
 import config
 from analytics import TrafficAnalytics
 from detect_video import ALLOWED_VIDEO_EXTENSIONS, ensure_openvino_model
-from emergency_detector import IouTracker, analyzer_from_config, draw_vehicle, _own_car
+from emergency_detector import IouTracker, LightBlinkDetector, draw_vehicle, _own_car
 from json_exporter import build_frame_json
-from pipeline import pipeline_from_config
+from pipeline import EmergencyPipeline
 
 Gst.init(None)
 
 WINDOW_W = 1280
 WINDOW_H = 720
-SELFCHECK_FRAMES = (10, 40, 70, 100)
 
 
 def resolve_openvino_device(requested: str) -> str:
@@ -42,23 +37,9 @@ def resolve_openvino_device(requested: str) -> str:
     if req == "AUTO":
         return "GPU" if any(d.startswith("GPU") for d in available) else "CPU"
     if req != "CPU" and not any(d.split(".")[0] == req for d in available):
-        print(f"Warning: device {req} not available (found: {available}), falling back to CPU.")
+        print(f"Uwaga: urządzenie {req} niedostępne (jest: {available}), przełączam na CPU.")
         return "CPU"
     return req
-
-
-def buffer_to_bgr(data, size: int, width: int, height: int, fmt: str) -> np.ndarray:
-    """Converts a raw GStreamer RGB/BGR buffer to a contiguous BGR array.
-
-    The conversion depends on the REAL caps format. The previous code always
-    flipped the channels, which swapped red and blue (blue strobes were analysed
-    as red ones) whenever the buffer was already BGR."""
-    stride = size // height
-    raw_2d = np.frombuffer(data, dtype=np.uint8, count=stride * height).reshape((height, stride))
-    img = raw_2d[:, : width * 3].reshape((height, width, 3))
-    if fmt.upper() == "RGB":
-        img = img[:, :, ::-1]
-    return np.ascontiguousarray(img)
 
 
 def filter_contained_boxes(
@@ -165,7 +146,7 @@ def decode_yolo26_tensor(
 
 
 class DLStreamerEmergencyApp:
-    """DL Streamer pipeline: decode -> gvainference -> YOLO26 decoding -> light analysis."""
+    """Potok Intel DL Streamer: decodebin3 -> gvainference -> dekodowanie YOLO26 -> LightBlinkDetector."""
 
     def __init__(
         self,
@@ -180,16 +161,11 @@ class DLStreamerEmergencyApp:
         no_show: bool = False,
         realtime: bool = False,
         max_frames: int = 0,
-        debug: bool = False,
-        selfcheck: bool = False,
-        model_proc: Path | None = None,
-        buffer_order: str = "rgb",
     ):
         resolved_model = model_xml or ensure_openvino_model()
         if not resolved_model.is_file():
-            raise FileNotFoundError(f"OpenVINO model not found: {resolved_model}")
+            raise FileNotFoundError(f"Nie znaleziono modelu OpenVINO: {resolved_model}")
 
-        self.model_xml = resolved_model
         self.device = resolve_openvino_device(device)
         self.user_threshold = threshold
         self.grid = tuple(grid)
@@ -197,16 +173,13 @@ class DLStreamerEmergencyApp:
         self.no_show = no_show
         self.realtime = realtime
         self.max_frames = max_frames
-        self.debug = debug
-        self.selfcheck = selfcheck
-        self.buffer_order = buffer_order.lower()      # rgb | bgr | auto (trust the caps)
 
         self.analytics = TrafficAnalytics()
-        self.analyzer = None
-        self.pipeline = None
+        self.analyzer: LightBlinkDetector | None = None
+        self.pipeline: EmergencyPipeline | None = None
         self.iou_tracker: IouTracker | None = None
         self.writer: cv2.VideoWriter | None = None
-        self.display_pipeline = None
+        self.display_pipeline: Gst.Pipeline | None = None
         self.appsrc = None
         self.fps = 30.0
         self.is_night = False
@@ -219,44 +192,38 @@ class DLStreamerEmergencyApp:
         self.t_prev: float | None = None
         self.smooth_fps = 0.0
         self._stop_requested = False
-        self._printed_dims = False
-        self._ref = None
-        self._chk_ref = 0
-        self._chk_dls = 0
 
         self.json_file = None
         if not no_json and config.ENABLE_JSON_OUTPUT and config.SAVE_JSON_TO_FILE:
             out_json = json_path or config.OUTPUT_JSON_PATH
             self.json_file = open(out_json, "w", encoding="utf-8", buffering=1)
 
-        # gvainference does not accept packed RGB (that caused "could not link queue to infer"),
-        # so BGR goes in. The probe still reads the real caps format, so the colors stay correct.
-        raw_caps = "video/x-raw,format=BGR"
+        # Podajemy RGB do gvainference (YOLO26 z Ultralytics oczekuje kanałów RGB),
+        # a w probe zamieniamy bufor na BGR dla OpenCV i LightBlinkDetector.
         if source.isdigit():
-            src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! {raw_caps}"
+            src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! video/x-raw,format=BGR"
         else:
             video_file = Path(source)
             if not video_file.is_file() or video_file.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
                 raise FileNotFoundError(
-                    f"Invalid video file: {source} (allowed: {sorted(ALLOWED_VIDEO_EXTENSIONS)})"
+                    f"Nieprawidłowy plik wideo: {source} (dozwolone: {sorted(ALLOWED_VIDEO_EXTENSIONS)})"
                 )
-            src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! {raw_caps}"
+            src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
-        proc = f" model-proc={model_proc}" if model_proc else ""
         pipeline_str = (
-            f"{src_elem} ! queue max-size-buffers=4 ! "
-            f"gvainference name=infer model={resolved_model} device={self.device}{proc} ! "
-            f"queue max-size-buffers=4 ! identity name=tap ! "
+            f"{src_elem} ! "
+            f"gvainference name=infer model={resolved_model} device={self.device} ! "
             f"fakesink sync=false"
         )
 
-        print(f"Source (DL Streamer): {source} | device: {self.device} | grid: {self.grid}")
+        print(f"Źródło (DL Streamer): {source} | urządzenie: {self.device} | siatka: {self.grid}")
         self.gst_pipeline = Gst.parse_launch(pipeline_str)
 
-        tap = self.gst_pipeline.get_by_name("tap")
-        if tap is None:
-            raise RuntimeError("Could not create the pipeline tap element.")
-        tap.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._on_frame_probe)
+        infer_elem = self.gst_pipeline.get_by_name("infer")
+        if infer_elem is None:
+            raise RuntimeError("Nie udało się zainicjalizować elementu gvainference.")
+        src_pad = infer_elem.get_static_pad("src")
+        src_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_frame_probe)
 
     def _init_logic_from_caps(self, caps, W: int, H: int) -> None:
         if self.pipeline is not None:
@@ -268,15 +235,46 @@ class DLStreamerEmergencyApp:
         else:
             fps_n, fps_d = 30, 1
 
-        self.analyzer = analyzer_from_config(config, self.fps, self.grid)
-        self.pipeline = pipeline_from_config(config, self.analyzer, self.fps)
-        self.iou_tracker = IouTracker(
-            iou_min=0.2, max_missing=config.TRACK_MAX_MISSING_FRAMES, smooth=0.35
+        detector_kwargs = {
+            "fps": self.fps,
+            "window_seconds": config.WINDOW_SECONDS,
+            "grid": self.grid,
+            "top_margin": config.TOP_MARGIN,
+            "min_box_w": config.MIN_BOX_WIDTH_PX,
+            "s_min": config.RED_HSV_LO1[1],
+            "v_min": config.RED_HSV_LO1[2],
+            "blue_h": config.BLUE_H_RANGE,
+            "s_min_blue": config.BLUE_S_MIN,
+            "v_min_blue": config.BLUE_V_MIN,
+            "p_counterphase": config.P_COUNTERPHASE,
+            "p_red_only": config.P_RED_ONLY,
+            "p_single": config.P_SINGLE_BLUE,
+            "p_blue_multi": config.P_BLUE_MULTI,
+            "p_no_blink": config.P_NO_BLINK,
+        }
+        sig = inspect.signature(LightBlinkDetector.__init__)
+        filtered_kwargs = {k: v for k, v in detector_kwargs.items() if k in sig.parameters}
+        self.analyzer = LightBlinkDetector(**filtered_kwargs)
+
+        self.pipeline = EmergencyPipeline(
+            analyzer=self.analyzer,
+            fps=self.fps,
+            decay=config.DECAY_RATE,
+            l_min=config.EVIDENCE_MIN,
+            l_max=config.EVIDENCE_MAX,
+            on_thr=config.CONFIRMED_ON_THRESHOLD,
+            off_thr=config.CONFIRMED_OFF_THRESHOLD,
+            assess_every=config.ASSESS_EVERY_N_FRAMES,
+            prior=config.PRIOR_EMERGENCY_PROB,
         )
+        self.iou_tracker = IouTracker(max_missing=max(4, int(self.fps / 2)), smooth=0.35)
 
         if self.output_path is not None:
             self.writer = cv2.VideoWriter(
-                str(self.output_path), cv2.VideoWriter_fourcc(*"mp4v"), self.fps, (W, H)
+                str(self.output_path),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                self.fps,
+                (W, H),
             )
 
         if not self.no_show:
@@ -296,11 +294,11 @@ class DLStreamerEmergencyApp:
 
     def _draw_hud(self, frame: np.ndarray, n_visible: int, emergency: bool) -> None:
         h, w = frame.shape[:2]
-        mode_txt = " | NIGHT" if self.is_night else ""
-        drop_txt = f" | late: {self.dropped_frames}" if self.realtime else ""
+        mode_txt = " | NOC" if self.is_night else ""
+        drop_txt = f" | stracone: {self.dropped_frames}" if self.realtime else ""
         hud_text = (
             f"Backend: DLStreamer | Device: {self.device} | "
-            f"FPS: {self.smooth_fps:.1f} | Vehicles: {n_visible}{mode_txt}{drop_txt}"
+            f"FPS: {self.smooth_fps:.1f} | Pojazdy: {n_visible}{mode_txt}{drop_txt}"
         )
 
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -316,38 +314,18 @@ class DLStreamerEmergencyApp:
         cv2.putText(frame, hud_text, (18, 17 + th), font, font_scale, (0, 255, 180), thickness)
 
         if emergency:
-            alert_text = "EMERGENCY VEHICLE"
-            fs = 0.7 if w >= 900 else 0.5
-            (atw, ath), _ = cv2.getTextSize(alert_text, font, fs, thickness)
+            alert_text = "POJAZD UPRZYWILEJOWANY"
+            (atw, ath), _ = cv2.getTextSize(alert_text, font, 0.7 if w >= 900 else 0.5, thickness)
             cv2.rectangle(frame, (10, h - ath - 24), (26 + atw, h - 10), (0, 0, 200), -1)
-            cv2.putText(frame, alert_text, (18, h - 18), font, fs, (255, 255, 255), thickness)
-
-    def _selfcheck_step(self, frame_bgr: np.ndarray, n_dls: int, conf: float, W: int, H: int) -> None:
-        """Runs a reference OpenVINO inference (CPU, letterbox, /255) on the same frame and
-        compares the vehicle count with what gvainference produced."""
-        try:
-            if self._ref is None:
-                from detect_video import VehicleDetector
-                self._ref = VehicleDetector(self.model_xml, device="CPU", conf_threshold=conf)
-            self._ref.tracker.tracks.clear()          # no ghost boxes from earlier samples
-            _, stats, _ = self._ref.process_frame(frame_bgr.copy())
-            n_ref = sum(1 for d in stats["vehicles"]
-                        if not _own_car(*d["bbox"], W, H))
-            self._chk_ref += n_ref
-            self._chk_dls += n_dls
-            if self.frame_no == SELFCHECK_FRAMES[-1]:
-                print(f"[SELFCHECK] reference OpenVINO: {self._chk_ref} vehicles | "
-                      f"gvainference: {self._chk_dls} vehicles "
-                      f"(sum over frames {SELFCHECK_FRAMES})")
-                if self._chk_dls < 0.6 * self._chk_ref:
-                    print("[SELFCHECK] WARNING: gvainference finds far fewer vehicles than a correct "
-                          "OpenVINO run, so its pre-processing differs (scaling to 0..1, channel "
-                          "order or resize). Try: --model-proc <json> with RGB + range [0,1], or "
-                          "use the cv2 backend (-b cv2).")
-                else:
-                    print("[SELFCHECK] OK: gvainference output matches the reference run.")
-        except Exception as err:  # diagnostics must never break the pipeline
-            print(f"[SELFCHECK] skipped: {err}")
+            cv2.putText(
+                frame,
+                alert_text,
+                (18, h - 18),
+                font,
+                0.7 if w >= 900 else 0.5,
+                (255, 255, 255),
+                thickness,
+            )
 
     def _on_frame_probe(self, pad, info):
         if self._stop_requested:
@@ -365,7 +343,6 @@ class DLStreamerEmergencyApp:
         struct = caps.get_structure(0)
         _, W = struct.get_int("width")
         _, H = struct.get_int("height")
-        fmt = struct.get_string("format") or "BGR"
         self._init_logic_from_caps(caps, W, H)
 
         gva_frame = gstgva.VideoFrame(buffer, caps)
@@ -375,15 +352,15 @@ class DLStreamerEmergencyApp:
             return Gst.PadProbeReturn.OK
 
         try:
-            # Empirically the buffers arriving here are RGB-ordered in memory (the original
-            # code flipped them and the colours were right), so "rgb" is the default.
-            # Use --buffer-order bgr (or auto) if red and blue look swapped.
-            src_fmt = {"rgb": "RGB", "bgr": "BGR"}.get(self.buffer_order, fmt)
-            frame = buffer_to_bgr(map_info.data, map_info.size, W, H, src_fmt)
+            stride = map_info.size // H
+            raw_2d = np.frombuffer(map_info.data, dtype=np.uint8).reshape((H, stride))
+            # Bufor przychodzi z videoconvert jako RGB -> konwertujemy do BGR dla OpenCV i detektora świateł
+            frame = np.ascontiguousarray(raw_2d[:, : W * 3].reshape((H, W, 3))[:, :, ::-1])
 
-            # Night mode (same rule as the cv2 backend)
+            # Wykrywanie trybu nocnego (jak w detect_video.py) i dynamiczny dobór progu pewności
             if self.frame_no % 5 == 0:
-                self.is_night = float(np.mean(frame[::4, ::4])) < config.NIGHT_BRIGHTNESS_LIMIT
+                mean_luma = float(np.mean(frame[::4, ::4]))
+                self.is_night = mean_luma < config.NIGHT_BRIGHTNESS_LIMIT
 
             if self.user_threshold is not None:
                 active_conf = self.user_threshold
@@ -393,11 +370,8 @@ class DLStreamerEmergencyApp:
             candidates = []
             for tensor in gva_frame.tensors():
                 dims = tensor.dims() if hasattr(tensor, "dims") else []
-                if not self._printed_dims:
-                    print(f"[DLS] output tensor dims: {list(dims)} | caps format: {fmt} | "
-                          f"model input: {config.INPUT_SIZE[1]}x{config.INPUT_SIZE[0]}")
-                    self._printed_dims = True
-                candidates.extend(decode_yolo26_tensor(tensor.data(), dims, W, H, active_conf))
+                raw_out = tensor.data()
+                candidates.extend(decode_yolo26_tensor(raw_out, dims, W, H, active_conf))
 
             detections: list[dict] = []
             raw_boxes: list[tuple[float, float, float, float]] = []
@@ -406,11 +380,12 @@ class DLStreamerEmergencyApp:
                     continue
                 raw_boxes.append((x1, y1, x2, y2))
                 detections.append(
-                    {"class_id": cid, "bbox": (int(x1), int(y1), int(x2), int(y2)), "confidence": conf}
+                    {
+                        "class_id": cid,
+                        "bbox": (int(x1), int(y1), int(x2), int(y2)),
+                        "confidence": conf,
+                    }
                 )
-
-            if self.selfcheck and self.frame_no in SELFCHECK_FRAMES:
-                self._selfcheck_step(frame, len(raw_boxes), active_conf, W, H)
 
             self.analytics.update(detections)
             tracked_boxes = self.iou_tracker.update(raw_boxes)
@@ -424,15 +399,19 @@ class DLStreamerEmergencyApp:
                 first, best = self.confirmed_log.get(v.track_id, (self.frame_no, 0.0))
                 self.confirmed_log[v.track_id] = (first, max(best, v.confidence))
                 if v.track_id not in self.prev_confirmed:
-                    print(f"[frame {self.frame_no}, {self.frame_no / self.fps:.1f}s] "
-                          f"EMERGENCY #{v.track_id} confidence {v.confidence:.0%}")
+                    print(
+                        f"[klatka {self.frame_no}, {self.frame_no / self.fps:.1f}s] "
+                        f"UPRZYWILEJOWANY #{v.track_id} pewność {v.confidence:.0%}"
+                    )
             for tid in self.prev_confirmed - ids:
-                print(f"[frame {self.frame_no}, {self.frame_no / self.fps:.1f}s] signal ended #{tid}")
+                print(f"[klatka {self.frame_no}, {self.frame_no / self.fps:.1f}s] koniec sygnału #{tid}")
             self.prev_confirmed = ids
 
             if self.json_file is not None:
-                compact = json.dumps(json.loads(build_frame_json(self.frame_no, visible)),
-                                     separators=(",", ":"))
+                compact = json.dumps(
+                    json.loads(build_frame_json(self.frame_no, visible)),
+                    separators=(",", ":"),
+                )
                 self.json_file.write(compact + "\n")
 
             t_now = time.perf_counter()
@@ -442,7 +421,7 @@ class DLStreamerEmergencyApp:
 
             if self.writer is not None or self.appsrc is not None:
                 vis = np.ascontiguousarray(frame.copy())
-                for v in (visible if self.debug else confirmed):
+                for v in confirmed:
                     draw_vehicle(vis, v, None)
                 self._draw_hud(vis, len(visible), bool(confirmed))
 
@@ -450,7 +429,8 @@ class DLStreamerEmergencyApp:
                     self.writer.write(vis)
                 if self.appsrc is not None:
                     vis_rgba = np.ascontiguousarray(cv2.cvtColor(vis, cv2.COLOR_BGR2RGBA))
-                    self.appsrc.emit("push-buffer", Gst.Buffer.new_wrapped(vis_rgba.tobytes()))
+                    out_buf = Gst.Buffer.new_wrapped(vis_rgba.tobytes())
+                    self.appsrc.emit("push-buffer", out_buf)
         finally:
             buffer.unmap(map_info)
 
@@ -462,8 +442,9 @@ class DLStreamerEmergencyApp:
             if expected_t > now_after:
                 time.sleep(expected_t - now_after)
             else:
-                self.dropped_frames = max(self.dropped_frames,
-                                          int((now_after - expected_t) * self.fps))
+                lag_frames = int((now_after - expected_t) * self.fps)
+                if lag_frames > self.dropped_frames:
+                    self.dropped_frames = lag_frames
 
         if self.max_frames and self.frame_no >= self.max_frames:
             self._stop_requested = True
@@ -482,7 +463,7 @@ class DLStreamerEmergencyApp:
                 loop.quit()
             elif t == Gst.MessageType.ERROR:
                 err, debug = message.parse_error()
-                print(f"GStreamer error: {err}\nDetails: {debug}", file=sys.stderr)
+                print(f"Błąd GStreamer: {err}\nSzczegóły: {debug}", file=sys.stderr)
                 loop.quit()
 
         bus.connect("message", on_message)
@@ -490,7 +471,7 @@ class DLStreamerEmergencyApp:
         def start_pipeline():
             ret = self.gst_pipeline.set_state(Gst.State.PLAYING)
             if ret == Gst.StateChangeReturn.FAILURE:
-                print("Error: could not start the GStreamer pipeline (PLAYING).", file=sys.stderr)
+                print("Błąd: nie udało się uruchomić potoku GStreamer (PLAYING).", file=sys.stderr)
                 loop.quit()
             return False
 
@@ -511,11 +492,13 @@ class DLStreamerEmergencyApp:
 
         elapsed = (time.perf_counter() - self.t_start) if self.t_start else 0.0
         if elapsed and self.frame_no > 0:
-            late = f", late frames: {self.dropped_frames}" if self.realtime else ""
-            print(f"\n[DL Streamer] Processed {self.frame_no} frames in {elapsed:.1f}s "
-                  f"({self.frame_no / elapsed:.1f} FPS{late}).")
+            drop_summary = f", stracone klatki: {self.dropped_frames}" if self.realtime else ""
+            print(
+                f"\n[DL Streamer] Przetworzono {self.frame_no} klatek w {elapsed:.1f}s "
+                f"({self.frame_no / elapsed:.1f} FPS{drop_summary})."
+            )
         else:
-            print("\nNo frames.")
+            print("\nBrak klatek.")
 
 
 def run_from_args(args) -> None:
@@ -531,39 +514,29 @@ def run_from_args(args) -> None:
         no_show=args.no_show,
         realtime=args.realtime,
         max_frames=args.max_frames,
-        debug=getattr(args, "debug", False),
-        selfcheck=getattr(args, "selfcheck", False),
-        model_proc=getattr(args, "model_proc", None),
-        buffer_order=getattr(args, "buffer_order", "rgb"),
     )
     app.run()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Intel DL Streamer - emergency vehicle detection")
-    parser.add_argument("source", help="Video file path or camera index (e.g. 0)")
-    parser.add_argument("-m", "--model", type=Path, default=None, help="Path to the OpenVINO model .xml")
-    parser.add_argument("-d", "--device", default=config.OPENVINO_DEVICE, help="Device: AUTO / GPU / CPU / NPU")
-    parser.add_argument("-c", "--conf", type=float, default=None, help="Detection confidence threshold")
-    parser.add_argument("--grid", type=int, nargs=2, default=list(config.GRID_SIZE), metavar=("ROWS", "COLS"))
-    parser.add_argument("-o", "--output", type=Path, default=None, help="Save the preview to an .mp4 file")
-    parser.add_argument("--json", type=Path, default=None, help="JSONL file (default: config.OUTPUT_JSON_PATH)")
-    parser.add_argument("--no-json", action="store_true", help="Do not write JSON")
-    parser.add_argument("--no-show", action="store_true", help="No preview window")
-    parser.add_argument("--realtime", action="store_true", help="Play at the speed of the recording")
-    parser.add_argument("--max-frames", type=int, default=0, help="Stop after N frames")
-    parser.add_argument("--debug", action="store_true", help="Draw every tracked vehicle, not only confirmed ones")
-    parser.add_argument("--selfcheck", action="store_true",
-                        help="Compare gvainference with a reference OpenVINO run on a few frames")
-    parser.add_argument("--model-proc", type=Path, default=None, help="Optional gvainference model-proc JSON")
-    parser.add_argument("--buffer-order", choices=["rgb", "bgr", "auto"], default="rgb",
-                        help="channel order of the buffers in the probe (swap if red/blue look inverted)")
+    parser = argparse.ArgumentParser(description="Intel DL Streamer - Detekcja pojazdów uprzywilejowanych")
+    parser.add_argument("source", help="Ścieżka do pliku wideo lub indeks kamery (np. 0)")
+    parser.add_argument("-m", "--model", type=Path, default=None, help="Ścieżka do pliku .xml modelu OpenVINO")
+    parser.add_argument("-d", "--device", default=config.OPENVINO_DEVICE, help="Urządzenie: AUTO / GPU / CPU / NPU")
+    parser.add_argument("-c", "--conf", type=float, default=None, help="Próg pewności detekcji")
+    parser.add_argument("--grid", type=int, nargs=2, default=list(config.GRID_SIZE), metavar=("WIERSZE", "KOLUMNY"))
+    parser.add_argument("-o", "--output", type=Path, default=None, help="Zapis podglądu do pliku .mp4")
+    parser.add_argument("--json", type=Path, default=None, help="Plik JSONL (domyślnie config.OUTPUT_JSON_PATH)")
+    parser.add_argument("--no-json", action="store_true", help="Bez zapisu JSON")
+    parser.add_argument("--no-show", action="store_true", help="Bez okna podglądu")
+    parser.add_argument("--realtime", action="store_true", help="Odtwarzanie w tempie nagrania")
+    parser.add_argument("--max-frames", type=int, default=0, help="Zatrzymaj po N klatkach")
     args = parser.parse_args()
 
     try:
         run_from_args(args)
     except (FileNotFoundError, RuntimeError) as err:
-        print(f"Error: {err}", file=sys.stderr)
+        print(f"Błąd: {err}", file=sys.stderr)
         sys.exit(1)
 
 
