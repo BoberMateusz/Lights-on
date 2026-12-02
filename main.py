@@ -3,7 +3,7 @@ main.py - jeden punkt wejścia do całego projektu detekcji pojazdów uprzywilej
 
     YOLO26 (OpenVINO)  ->  tracker IoU  ->  analiza świateł (czerwone/niebieskie, Hz)
                        ->  EmergencyPipeline (dowody log-odds + histereza)  ->  HUD + JSON
-
+Have fun!
 Przykłady:
     python main.py video/clip-01.mp4                       # podgląd, tempo "jak się da"
     python main.py video/clip-01.mp4 --realtime            # podgląd w tempie nagrania
