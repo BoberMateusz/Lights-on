@@ -2,7 +2,7 @@
 dlstreamer_app.py - Intel DL Streamer pipeline (GStreamer + gvainference on NPU/GPU)
 with the same light analysis / decision logic as the cv2 backend.
 
-    filesrc ! decodebin3 ! videoconvert(RGB) ! queue ! gvainference ! queue ! identity(tap)
+    filesrc ! decodebin3 ! videoconvert(BGR) ! queue ! gvainference ! queue ! identity(tap)
 
 Inference and the light analysis run in different threads (queues), so a slow
 analysis no longer stalls the inference (this was the main source of latency).
@@ -227,9 +227,9 @@ class DLStreamerEmergencyApp:
             out_json = json_path or config.OUTPUT_JSON_PATH
             self.json_file = open(out_json, "w", encoding="utf-8", buffering=1)
 
-        # RGB goes into gvainference (YOLO expects RGB); the probe converts it to BGR
-        # for OpenCV based on the real caps format.
-        raw_caps = "video/x-raw,format=RGB"
+        # gvainference does not accept packed RGB (that caused "could not link queue to infer"),
+        # so BGR goes in. The probe still reads the real caps format, so the colors stay correct.
+        raw_caps = "video/x-raw,format=BGR"
         if source.isdigit():
             src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! {raw_caps}"
         else:
@@ -363,7 +363,7 @@ class DLStreamerEmergencyApp:
         struct = caps.get_structure(0)
         _, W = struct.get_int("width")
         _, H = struct.get_int("height")
-        fmt = struct.get_string("format") or "RGB"
+        fmt = struct.get_string("format") or "BGR"
         self._init_logic_from_caps(caps, W, H)
 
         gva_frame = gstgva.VideoFrame(buffer, caps)
