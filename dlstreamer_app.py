@@ -1,6 +1,6 @@
 """
-dlstreamer_app.py - potok Intel DL Streamer (GStreamer + OpenVINO)
-zintegrowany z analizą świateł (LightBlinkDetector + EmergencyPipeline), podglądem HUD i JSON.
+dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
+z własnym dekodowaniem tensora YOLO26, analizą świateł i podglądem HUD.
 """
 import argparse
 import json
@@ -18,7 +18,7 @@ from gi.repository import GLib, Gst  # type: ignore[import-not-found]  # noqa: E
 import gstgva  # type: ignore[import-not-found]  # noqa: E402
 
 import config
-from analytics import ALLOWED_CLASSES, ALLOWED_LABELS, TrafficAnalytics
+from analytics import ALLOWED_CLASSES, TrafficAnalytics
 from detect_video import ALLOWED_VIDEO_EXTENSIONS, ensure_openvino_model
 from emergency_detector import IouTracker, LightBlinkDetector, draw_vehicle, _own_car
 from json_exporter import build_frame_json
@@ -38,8 +38,65 @@ def resolve_openvino_device(requested: str) -> str:
     return req
 
 
+def decode_yolo26_tensor(raw_tensor: np.ndarray, orig_w: int, orig_h: int, conf_thr: float) -> list[tuple[float, float, float, float, float, int]]:
+    """Dekoduje surowy tensor wyjściowy YOLO26 (N, 6) lub (84, 8400) z gvainference."""
+    preds = np.squeeze(raw_tensor)
+    if preds.ndim == 1:
+        preds = np.expand_dims(preds, axis=0)
+
+    in_h, in_w = config.INPUT_SIZE
+    # gvainference domyślnie używa pre-proc=ie (rozciągnięcie lub aspect-ratio; sprawdzamy skalę)
+    scale = min(in_h / orig_h, in_w / orig_w)
+    new_w, new_h = round(orig_w * scale), round(orig_h * scale)
+    pad_x = (in_w - new_w) / 2.0
+    pad_y = (in_h - new_h) / 2.0
+
+    candidates = []
+    if preds.shape[-1] == 6:
+        for row in preds:
+            x1_p, y1_p, x2_p, y2_p, score, cid_f = row[:6]
+            cid = int(round(float(cid_f)))
+            conf = float(score)
+            if cid not in config.TARGET_CLASSES or conf < conf_thr:
+                continue
+            x1 = max(0.0, min(float(orig_w), (float(x1_p) - pad_x) / scale))
+            y1 = max(0.0, min(float(orig_h), (float(y1_p) - pad_y) / scale))
+            x2 = max(0.0, min(float(orig_w), (float(x2_p) - pad_x) / scale))
+            y2 = max(0.0, min(float(orig_h), (float(y2_p) - pad_y) / scale))
+            if x2 > x1 and y2 > y1:
+                candidates.append((x1, y1, x2, y2, conf, cid))
+    else:
+        if preds.shape[0] < preds.shape[1]:
+            preds = preds.T
+        class_ids = list(config.TARGET_CLASSES)
+        class_cols = [4 + cid for cid in class_ids]
+        scores_mat = preds[:, class_cols]
+        best_col = np.argmax(scores_mat, axis=1)
+        best_scores = scores_mat[np.arange(len(preds)), best_col]
+        mask = best_scores >= conf_thr
+
+        boxes_xywh, confs, raw_cands = [], [], []
+        for pred, score, col_i in zip(preds[mask], best_scores[mask], best_col[mask]):
+            cx, cy, bw, bh = pred[:4]
+            cid = class_ids[int(col_i)]
+            x1 = max(0.0, min(float(orig_w), (float(cx) - float(bw) / 2.0 - pad_x) / scale))
+            y1 = max(0.0, min(float(orig_h), (float(cy) - float(bh) / 2.0 - pad_y) / scale))
+            x2 = max(0.0, min(float(orig_w), (float(cx) + float(bw) / 2.0 - pad_x) / scale))
+            y2 = max(0.0, min(float(orig_h), (float(cy) + float(bh) / 2.0 - pad_y) / scale))
+            if x2 > x1 and y2 > y1:
+                boxes_xywh.append((int(x1), int(y1), int(x2 - x1), int(y2 - y1)))
+                confs.append(float(score))
+                raw_cands.append((x1, y1, x2, y2, float(score), cid))
+        if raw_cands:
+            idxs = cv2.dnn.NMSBoxes(boxes_xywh, confs, conf_thr, config.IOU_NMS_THRESHOLD)
+            for idx in np.asarray(idxs).reshape(-1).tolist():
+                candidates.append(raw_cands[int(idx)])
+
+    return candidates
+
+
 class DLStreamerEmergencyApp:
-    """Potok Intel DL Streamer: decodebin3 -> gvadetect -> gvatrack -> LightBlinkDetector -> HUD/JSON."""
+    """Potok Intel DL Streamer: decodebin3 -> gvainference -> dekodowanie YOLO26 -> LightBlinkDetector."""
 
     def __init__(
         self,
@@ -99,20 +156,21 @@ class DLStreamerEmergencyApp:
                 )
             src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
+        # gvainference z pre-proc-config=VAAPI_SURFACE_SHARING / resize-aspect-ratio=true (letterbox jak w YOLO)
         pipeline_str = (
             f"{src_elem} ! "
-            f"gvadetect name=detector model={resolved_model} device={self.device} threshold={self.conf_threshold} ! "
-            f"gvatrack name=tracker tracking-type=short-term-imageless ! "
+            f"gvainference name=infer model={resolved_model} device={self.device} "
+            f"pre-process-config=RESIZE_TYPE=ASPECT_RATIO ! "
             f"fakesink sync={'true' if realtime else 'false'}"
         )
 
         print(f"Źródło (DL Streamer): {source} | urządzenie: {self.device} | siatka: {self.grid}")
         self.gst_pipeline = Gst.parse_launch(pipeline_str)
 
-        tracker_elem = self.gst_pipeline.get_by_name("tracker")
-        if tracker_elem is None:
-            raise RuntimeError("Nie udało się zainicjalizować elementu gvatrack.")
-        src_pad = tracker_elem.get_static_pad("src")
+        infer_elem = self.gst_pipeline.get_by_name("infer")
+        if infer_elem is None:
+            raise RuntimeError("Nie udało się zainicjalizować elementu gvainference.")
+        src_pad = infer_elem.get_static_pad("src")
         src_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_frame_probe)
 
     def _init_logic_from_caps(self, caps, W: int, H: int) -> None:
@@ -161,7 +219,6 @@ class DLStreamerEmergencyApp:
                 (W, H),
             )
 
-        # Osobny potok wyświetlający wyrenderowaną klatkę BGR z konturami draw_vehicle + HUD
         if not self.no_show:
             disp_str = (
                 f"appsrc name=disp_src is-live=true format=time "
@@ -223,31 +280,23 @@ class DLStreamerEmergencyApp:
             raw_2d = np.frombuffer(map_info.data, dtype=np.uint8).reshape((H, stride))
             frame = raw_2d[:, : W * 3].reshape((H, W, 3))
 
+            # Wyciągamy surowy tensor z gvainference i dekodujemy boxy YOLO26
+            candidates = []
+            for tensor in gva_frame.tensors():
+                raw_out = tensor.data()
+                candidates.extend(decode_yolo26_tensor(raw_out, W, H, self.conf_threshold))
+
             detections: list[dict] = []
             raw_boxes: list[tuple[float, float, float, float]] = []
-
-            for roi in gva_frame.regions():
-                cid = roi.label_id()
-                if cid not in ALLOWED_CLASSES:
-                    mapped_id = ALLOWED_LABELS.get((roi.label() or "").lower())
-                    if mapped_id is None:
-                        continue
-                    cid = mapped_id
-
-                rect = roi.rect()
-                x1, y1 = float(rect.x), float(rect.y)
-                x2, y2 = float(rect.x + rect.w), float(rect.y + rect.h)
-
+            for x1, y1, x2, y2, conf, cid in candidates:
                 if _own_car(x1, y1, x2, y2, W, H):
                     continue
-
                 raw_boxes.append((x1, y1, x2, y2))
                 detections.append(
                     {
-                        "track_id": roi.object_id(),
                         "class_id": cid,
                         "bbox": (int(x1), int(y1), int(x2), int(y2)),
-                        "confidence": roi.confidence(),
+                        "confidence": conf,
                     }
                 )
 
@@ -283,7 +332,6 @@ class DLStreamerEmergencyApp:
             self.smooth_fps = inst_fps if not self.smooth_fps else (0.9 * self.smooth_fps + 0.1 * inst_fps)
             self.t_prev = t_now
 
-            # Renderujemy ramki i HUD identycznie jak w cv2
             if self.writer is not None or self.appsrc is not None:
                 vis = np.ascontiguousarray(frame.copy())
                 for v in visible:
