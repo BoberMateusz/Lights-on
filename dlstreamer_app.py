@@ -1,6 +1,6 @@
 """
 dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
-z własnym dekodowaniem tensora YOLO26, analizą świateł i powiększonym podglądem HUD.
+z własnym dekodowaniem tensora YOLO26, analizą świateł i podglądem HUD (kolory 1:1 jak w cv2).
 """
 import argparse
 import json
@@ -238,11 +238,12 @@ class DLStreamerEmergencyApp:
         if not self.no_show:
             disp_w = max(W, DISPLAY_WIDTH)
             disp_h = max(H, DISPLAY_HEIGHT)
+            # RGBA gwarantuje identyczne kolory jak w cv2 bez zamiany kanałów R/B przez ximagesink
             disp_str = (
                 f"appsrc name=disp_src is-live=true format=time "
-                f"caps=video/x-raw,format=BGR,width={W},height={H},framerate={fps_n}/{fps_d} ! "
-                f"videoconvert ! videoscale ! video/x-raw,width={disp_w},height={disp_h} ! "
-                f"ximagesink sync=false"
+                f"caps=video/x-raw,format=RGBA,width={W},height={H},framerate={fps_n}/{fps_d} ! "
+                f"videoscale ! video/x-raw,format=RGBA,width={disp_w},height={disp_h} ! "
+                f"videoconvert ! ximagesink sync=false"
             )
             self.display_pipeline = Gst.parse_launch(disp_str)
             self.appsrc = self.display_pipeline.get_by_name("disp_src")
@@ -353,14 +354,16 @@ class DLStreamerEmergencyApp:
 
             if self.writer is not None or self.appsrc is not None:
                 vis = np.ascontiguousarray(frame.copy())
-                for v in visible:
+                # Rysujemy WYŁĄCZNIE potwierdzone pojazdy uprzywilejowane (czerwone ramki)
+                for v in confirmed:
                     draw_vehicle(vis, v, None)
                 self._draw_hud(vis, len(visible), bool(confirmed))
 
                 if self.writer is not None:
                     self.writer.write(vis)
                 if self.appsrc is not None:
-                    out_buf = Gst.Buffer.new_wrapped(vis.tobytes())
+                    vis_rgba = np.ascontiguousarray(cv2.cvtColor(vis, cv2.COLOR_BGR2RGBA))
+                    out_buf = Gst.Buffer.new_wrapped(vis_rgba.tobytes())
                     self.appsrc.emit("push-buffer", out_buf)
         finally:
             buffer.unmap(map_info)
