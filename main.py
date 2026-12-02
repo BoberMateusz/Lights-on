@@ -172,8 +172,7 @@ def run(args) -> None:
                         frame_no += actual_skip
                     if end_of_video:
                         break
-                    pipeline.hold(skip)  # keep blink Hz time-axis accurate
-                    frame_no += skip
+
 
             ok, frame = cap.read()
             if not ok:
