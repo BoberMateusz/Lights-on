@@ -292,6 +292,8 @@ def run(args) -> None:
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Detekcja pojazdów uprzywilejowanych i ich świateł.")
     ap.add_argument("source", help="plik wideo (.mp4/.avi/.mov/.mkv) albo indeks kamery, np. 0")
+    ap.add_argument("-b", "--backend", choices=["cv2", "dlstreamer"], default="cv2",
+                    help="silnik przetwarzania: cv2 (domyślny) lub dlstreamer")
     ap.add_argument("-o", "--output", type=Path, help="zapis podglądu do pliku .mp4")
     ap.add_argument("-d", "--device", default=config.OPENVINO_DEVICE,
                     help="OpenVINO: AUTO / GPU / CPU / NPU (domyślnie z config.py)")
@@ -308,7 +310,12 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
-    run(parse_args(argv))
+    args = parse_args(argv)
+    if args.backend == "dlstreamer":
+        from dlstreamer_app import run_from_args
+        run_from_args(args)
+    else:
+        run(args)
 
 
 if __name__ == "__main__":
