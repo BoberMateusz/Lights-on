@@ -85,7 +85,7 @@ SMALL_BOX_W = 70                                 # Boxes narrower than this get 
 P_BLUE_SMALL = 0.78                              # Single blinking blue cell on a distant vehicle
 
 # --- Runtime ---
-CONFIRM_MIN_SECONDS = 0.8                        # Continuous valid blinking required before CONFIRMED
+CONFIRM_MIN_SECONDS = 0.4                        # Continuous valid blinking required before CONFIRMED
 YOLO_EVERY_N_FRAMES = 1                          # 1 = detect on every frame (GPU has the headroom)
 TRACK_MAX_MISSING_FRAMES = 8                     # Keep the track ID alive across YOLO dropouts
 
@@ -95,10 +95,10 @@ TRACK_MAX_MISSING_FRAMES = 8                     # Keep the track ID alive acros
 DECAY_RATE = 0.93                               # Szybciej gasną dowody, jeśli sygnał zaniknie
 EVIDENCE_MIN = -3.0                              # Dolny limit skumulowanych dowodów
 EVIDENCE_MAX = 6.0                               # Górny limit skumulowanych dowodów
-CONFIRMED_ON_THRESHOLD = 4.8                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
+CONFIRMED_ON_THRESHOLD = 3.5                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
 CONFIRMED_OFF_THRESHOLD = 0.7                    # Próg wyjścia ze stanu CONFIRMED
 PRIOR_EMERGENCY_PROB = 0.05                      # Aprioryczne prawdopodobieństwo (5%)
-ASSESS_EVERY_N_FRAMES = 3                        # Ocena wzorca migania co N-tą klatkę
+ASSESS_EVERY_N_FRAMES = 2                        # Ocena wzorca migania co N-tą klatkę
 
 # =========================================================================
 # 6. OUTPUT & JSON SETTINGS
