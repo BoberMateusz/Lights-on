@@ -1,15 +1,13 @@
 """
 dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
-z własnym dekodowaniem tensora YOLO26, analizą świateł, licznikiem straconych klatek i HUD.
+z pełną zgodnością wizualną i logiką detekcji 1:1 względem wariantu OpenCV (cv2).
 """
 import argparse
+import inspect
 import json
-import os
 import sys
 import time
 from pathlib import Path
-
-os.environ.setdefault("OV_CACHE_DIR", "/tmp/ov_cache")
 
 import cv2
 import numpy as np
@@ -28,9 +26,6 @@ from json_exporter import build_frame_json
 from pipeline import EmergencyPipeline
 
 Gst.init(None)
-
-DISPLAY_WIDTH = 1280
-DISPLAY_HEIGHT = 720
 
 
 def resolve_openvino_device(requested: str) -> str:
@@ -203,21 +198,28 @@ class DLStreamerEmergencyApp:
         else:
             fps_n, fps_d = 30, 1
 
-        self.analyzer = LightBlinkDetector(
-            fps=self.fps,
-            window_seconds=config.WINDOW_SECONDS,
-            grid=self.grid,
-            top_margin=config.TOP_MARGIN,
-            min_box_w=config.MIN_BOX_WIDTH_PX,
-            s_min=config.RED_HSV_LO1[1],
-            v_min=config.RED_HSV_LO1[2],
-            blue_h=config.BLUE_H_RANGE,
-            s_min_blue=config.BLUE_S_MIN,
-            v_min_blue=config.BLUE_V_MIN,
-            p_red_only=config.P_RED_ONLY,
-            p_single=config.P_SINGLE_BLUE,
-            p_blue_multi=config.P_BLUE_MULTI,
-        )
+        # Przekazujemy komplet parametrów z config.py (identycznie jak w cv2)
+        detector_kwargs = {
+            "fps": self.fps,
+            "window_seconds": config.WINDOW_SECONDS,
+            "grid": self.grid,
+            "top_margin": config.TOP_MARGIN,
+            "min_box_w": config.MIN_BOX_WIDTH_PX,
+            "s_min": config.RED_HSV_LO1[1],
+            "v_min": config.RED_HSV_LO1[2],
+            "blue_h": config.BLUE_H_RANGE,
+            "s_min_blue": config.BLUE_S_MIN,
+            "v_min_blue": config.BLUE_V_MIN,
+            "p_counterphase": config.P_COUNTERPHASE,
+            "p_red_only": config.P_RED_ONLY,
+            "p_single": config.P_SINGLE_BLUE,
+            "p_blue_multi": config.P_BLUE_MULTI,
+            "p_no_blink": config.P_NO_BLINK,
+        }
+        sig = inspect.signature(LightBlinkDetector.__init__)
+        filtered_kwargs = {k: v for k, v in detector_kwargs.items() if k in sig.parameters}
+        self.analyzer = LightBlinkDetector(**filtered_kwargs)
+
         self.pipeline = EmergencyPipeline(
             analyzer=self.analyzer,
             fps=self.fps,
@@ -240,12 +242,11 @@ class DLStreamerEmergencyApp:
             )
 
         if not self.no_show:
-            disp_w = max(W, DISPLAY_WIDTH)
-            disp_h = max(H, DISPLAY_HEIGHT)
+            # Natywna rozdzielczość (W, H) jak w cv2 + RGBA 1:1 bez zamiany kolorów
             disp_str = (
-                f"appsrc name=disp_src is-live=true max-buffers=1 drop=true format=time "
+                f"appsrc name=disp_src is-live=true format=time "
                 f"caps=video/x-raw,format=RGBA,width={W},height={H},framerate={fps_n}/{fps_d} ! "
-                f"videoscale method=0 ! video/x-raw,format=RGBA,width={disp_w},height={disp_h} ! "
+                f"queue max-size-buffers=2 leaky=downstream ! "
                 f"videoconvert ! ximagesink sync=false"
             )
             self.display_pipeline = Gst.parse_launch(disp_str)
@@ -254,31 +255,37 @@ class DLStreamerEmergencyApp:
 
     def _draw_hud(self, frame: np.ndarray, n_visible: int, emergency: bool) -> None:
         h, w = frame.shape[:2]
-        drop_info = f" | Drop: {self.dropped_frames}" if self.realtime else ""
+        drop_txt = f" | stracone: {self.dropped_frames}" if self.realtime else ""
         hud_text = (
-            f"DLStreamer ({self.device}) | FPS: {self.smooth_fps:.1f} | "
-            f"Auta: {n_visible}{drop_info}"
+            f"Backend: DLStreamer | Device: {self.device} | "
+            f"FPS: {self.smooth_fps:.1f} | Pojazdy: {n_visible}{drop_txt}"
         )
 
         font = cv2.FONT_HERSHEY_SIMPLEX
-        thickness = 2 if w >= 960 else 1
+        thickness = 2 if w >= 900 else 1
         font_scale = 0.6
         (tw, th), _ = cv2.getTextSize(hud_text, font, font_scale, thickness)
-        max_bar_w = int(w * 0.94)
-        if tw + 16 > max_bar_w:
-            font_scale = max(0.35, font_scale * (max_bar_w - 16) / max(1, tw))
+        max_w = int(w * 0.95)
+        if tw + 16 > max_w:
+            font_scale = max(0.35, font_scale * (max_w - 16) / max(1, tw))
             (tw, th), _ = cv2.getTextSize(hud_text, font, font_scale, thickness)
 
-        pad_x = 8
-        bar_h = th + 16
-        cv2.rectangle(frame, (8, 8), (8 + tw + 2 * pad_x, 8 + bar_h), (20, 20, 20), -1)
-        cv2.putText(frame, hud_text, (8 + pad_x, 8 + th + 6), font, font_scale, (0, 255, 180), thickness)
+        cv2.rectangle(frame, (10, 10), (26 + tw, 24 + th), (20, 20, 20), -1)
+        cv2.putText(frame, hud_text, (18, 17 + th), font, font_scale, (0, 255, 180), thickness)
 
         if emergency:
             alert_text = "POJAZD UPRZYWILEJOWANY"
-            (atw, ath), _ = cv2.getTextSize(alert_text, font, font_scale, thickness)
-            cv2.rectangle(frame, (8, h - ath - 22), (8 + atw + 2 * pad_x, h - 8), (0, 0, 200), -1)
-            cv2.putText(frame, alert_text, (8 + pad_x, h - 15), font, font_scale, (255, 255, 255), thickness)
+            (atw, ath), _ = cv2.getTextSize(alert_text, font, 0.7 if w >= 900 else 0.5, thickness)
+            cv2.rectangle(frame, (10, h - ath - 24), (26 + atw, h - 10), (0, 0, 200), -1)
+            cv2.putText(
+                frame,
+                alert_text,
+                (18, h - 18),
+                font,
+                0.7 if w >= 900 else 0.5,
+                (255, 255, 255),
+                thickness,
+            )
 
     def _on_frame_probe(self, pad, info):
         if self._stop_requested:
