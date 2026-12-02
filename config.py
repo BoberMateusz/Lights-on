@@ -9,7 +9,7 @@ from pathlib import Path
 MODEL_NAME = "yolo26s.pt"                       # Model bazowy YOLO: yolo26n.pt, yolo26s.pt
 MODEL_DIR = Path("yolo26s_openvino_model")
 MODEL_XML = MODEL_DIR / "yolo26s.xml"
-OPENVINO_DEVICE = "NPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
+OPENVINO_DEVICE = "GPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
 INPUT_SIZE = (640, 640)                         # Rozdzielczość wejściowa dla sieci OpenVINO (np. 640x640 lub 1280x1280)
 
 # Klucze COCO mapowane do jednolitej kategorii 'Vehicle'
@@ -36,38 +36,38 @@ TRACKER_GHOST_CONFIDENCE = 0.50                  # Sztuczna wartość confidence
 # =========================================================================
 # 4. LIGHT & STROBE ANALYSIS (LightBlinkDetector)
 # =========================================================================
-WINDOW_SECONDS = 1.3                             # Długość okna czasowego analizy błysków (w sekundach)
-GRID_SIZE = (4, 5)                               # Podział wycinka pojazdu (wiersze, kolumny)
-TOP_MARGIN = 0.20                                # Margines rozszerzenia ramki w górę (dla belki świetlnej)
-MIN_BOX_WIDTH_PX = 26                            # Minimalna szerokość ramki auta (px) - odcina dalekie szumy tła
+WINDOW_SECONDS = 1.5                             # Długość okna czasowego analizy błysków (w sekundach)
+GRID_SIZE = (4, 4)                               # Podział wycinka dachu (wiersze, kolumny)
+TOP_MARGIN = 0.15                                # Margines rozszerzenia ramki w górę (dla belki świetlnej)
+MIN_BOX_WIDTH_PX = 40                            # Minimalna szerokość ramki auta (px) do analizy stroboskopowej
 
-# Progi kolorów HSV (wysokie V eliminuje niebieskie znaki drogowe i odbicia nieba)
-RED_HSV_LO1 = (0, 110, 175)
+# Progi kolorów HSV
+RED_HSV_LO1 = (0, 100, 190)
 RED_HSV_HI1 = (10, 255, 255)
-RED_HSV_LO2 = (170, 110, 175)
+RED_HSV_LO2 = (170, 100, 190)
 RED_HSV_HI2 = (180, 255, 255)
 
-BLUE_H_RANGE = (95, 132)                         # Węższy zakres niebieskiego (odcina turkus i fiolet)
-BLUE_S_MIN = 95
-BLUE_V_MIN = 185
+BLUE_H_RANGE = (90, 135)                         # Zakres H niebieskiego (bez turkusu krzyży aptek <90 i fioletu neonów >135)
+BLUE_S_MIN = 80
+BLUE_V_MIN = 200
 
-# Progi oceny prawdopodobieństwa (Probability / Confidence Level: wartości 0.0 - 1.0)
-P_COUNTERPHASE = 0.93                            # Czerwony/niebieski lub niebieski/niebieski w naprzemiennej fazie
-P_BLUE_MULTI = 0.85                              # Niebieski błyskający w kilku komórkach siatki (prawdziwy stroboskop)
-P_SINGLE_BLUE = 0.56                             # Miga tylko 1 niebieska komórka (nie wywołuje alarmu od pojedynczego odblasku)
-P_RED_ONLY = 0.50                                # Miga tylko czerwony (kierunkowskaz / stop nie podnosi dowodów)
-P_NO_BLINK = 0.44                                # Brak rozpoznanego wzorca migania (szybciej zbija fałszywe piki)
+# Progi oceny prawdopodobieństwa (Probability / Confidence Level)
+P_COUNTERPHASE = 0.90                            # Czerwony/niebieski lub niebieski/niebieski w naprzemiennej fazie
+P_BLUE_MULTI = 0.80                              # Niebieski błyskający w kilku komórkach siatki
+P_SINGLE_BLUE = 0.505                            # Miga tylko 1 niebieska komórka
+P_RED_ONLY = 0.50                                # Miga tylko czerwony (kierunkowskaz / awaryjne)
+P_NO_BLINK = 0.47                                # Brak rozpoznanego wzorca migania
 
 # =========================================================================
 # 5. PIPELINE HYSTERESIS & EVIDENCE (EmergencyPipeline)
 # =========================================================================
-DECAY_RATE = 0.975                               # Wygaszanie dowodów po każdej klatce
+DECAY_RATE = 0.99                                # Szybkość wygasania dowodów log-odds po każdej klatce
 EVIDENCE_MIN = -3.0                              # Dolny limit skumulowanych dowodów
 EVIDENCE_MAX = 6.0                               # Górny limit skumulowanych dowodów
-CONFIRMED_ON_THRESHOLD = 2.3                     # Próg wejścia w stan CONFIRMED (~91% pewności - brak false positives)
-CONFIRMED_OFF_THRESHOLD = 0.9                    # Próg wyjścia ze stanu CONFIRMED
-PRIOR_EMERGENCY_PROB = 0.05                      # Aprioryczne prawdopodobieństwo (5%)
-ASSESS_EVERY_N_FRAMES = 1                        # Ocena wzorca migania na każdej klatce
+CONFIRMED_ON_THRESHOLD = 3.0                     # Próg wejścia w stan CONFIRMED (log-odds ~3.0 -> prob ~95%)
+CONFIRMED_OFF_THRESHOLD = 1.0                    # Próg wyjścia ze stanu CONFIRMED
+PRIOR_EMERGENCY_PROB = 0.05                      # Aprioryczne prawdopodobieństwo, że losowy pojazd jest uprzywilejowany (5%)
+ASSESS_EVERY_N_FRAMES = 3                        # Ocena wzorca migania co N-tą klatkę
 
 # =========================================================================
 # 6. OUTPUT & JSON SETTINGS
