@@ -37,7 +37,7 @@ WINDOW_SECONDS = 1.5                             # Nieco krótsze okno = szybsza
 GRID_SIZE = (4, 6)                               # Lżejsza siatka (mniej obliczeń, szybciej)
 TOP_MARGIN = 0.15                                # Margines nad autem
 ROOF_ONLY_ANALYSIS = True                        # ANALIZUJEMY TYLKO GÓRNĄ CZĘŚĆ AUTA (odcina stop/hamulec na dole!)
-ROOF_HEIGHT_RATIO = 0.30                         # Górne 45% wysokości auta to strefa kogutów/belek
+ROOF_HEIGHT_RATIO = 0.00                         # Górne 45% wysokości auta to strefa kogutów/belek
 
 MIN_BOX_WIDTH_PX = 14                            # Pomijamy mikroskopijne auta z daleka
 MIN_DEPTH = 0.55                                 # WYMAGANA GŁĘBOKOŚĆ MIGANIA: światło stopu świeci ciągle (~0.1), kogut musi przygasać!
