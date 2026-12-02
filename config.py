@@ -79,7 +79,7 @@ MIN_DUTY = 0.10                                  # Fraction of time the lamp is 
 MAX_DUTY = 0.90                                  # above = steady light (brake light)
 SPECTRAL_SHARE = 0.50                            # Share of band power the FFT peak must hold (noise rejection)
 COUNTERPHASE_CORR = -0.35                        # Correlation of red vs blue signals regarded as counter-phase
-MIN_LAMP_OBS = 3                                 # Minimum number of frames in which the lamp blob must be seen
+MIN_LAMP_OBS = 6                                 # Minimum number of frames in which the lamp blob must be seen
 UPSCALE_MIN_W = 96                               # Crops narrower than this (px) are upscaled (distant vehicles)
 SMALL_BOX_W = 70                                 # Boxes narrower than this get the relaxed single-lamp rule
 P_BLUE_SMALL = 0.78                              # Single blinking blue cell on a distant vehicle
@@ -95,8 +95,8 @@ TRACK_MAX_MISSING_FRAMES = 8                     # Keep the track ID alive acros
 DECAY_RATE = 0.93                               # Szybciej gasną dowody, jeśli sygnał zaniknie
 EVIDENCE_MIN = -3.0                              # Dolny limit skumulowanych dowodów
 EVIDENCE_MAX = 6.0                               # Górny limit skumulowanych dowodów
-CONFIRMED_ON_THRESHOLD = 3.8                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
-CONFIRMED_OFF_THRESHOLD = 0.7                    # Próg wyjścia ze stanu CONFIRMED
+CONFIRMED_ON_THRESHOLD = 4.2                     # Lekko obniżony próg wejścia w stan CONFIRMED (szybsza reakcja)
+CONFIRMED_OFF_THRESHOLD = 2.0                    # Próg wyjścia ze stanu CONFIRMED
 PRIOR_EMERGENCY_PROB = 0.05                      # Aprioryczne prawdopodobieństwo (5%)
 ASSESS_EVERY_N_FRAMES = 2                        # Ocena wzorca migania co N-tą klatkę
 
