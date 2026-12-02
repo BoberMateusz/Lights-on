@@ -19,7 +19,7 @@ TARGET_CLASSES = {2, 3, 5, 7}
 # =========================================================================
 # 2. CONFIDENCE & DETECTION THRESHOLDS
 # =========================================================================
-BASE_CONF_THRESHOLD = 0.45                       # Kompromis między łapaniem aut z daleka a brakiem śmieci w tle
+BASE_CONF_THRESHOLD = 0.25                       # Złoty środek: łapie całe bryły aut z daleka bez śmieci w tle
 NIGHT_CONF_THRESHOLD = 0.11
 NIGHT_BRIGHTNESS_LIMIT = 75.0
 IOU_NMS_THRESHOLD = 0.45
@@ -38,7 +38,9 @@ TRACKER_GHOST_CONFIDENCE = 0.50
 # =========================================================================
 WINDOW_SECONDS = 1.3
 GRID_SIZE = (4, 5)
-TOP_MARGIN = 0.20                                # Margines rozszerzenia ramki w górę (dla belki świetlnej)
+BOX_MARGIN_X = 0.14                              # Rozszerzenie całego boxa w lewo i prawo (+14% na stronę)
+BOX_MARGIN_Y = 0.14                              # Rozszerzenie całego boxa w górę i w dół (+14% na stronę)
+TOP_MARGIN = 0.20                                # Dodatkowy margines w górę (dla wysokiej belki na dachu)
 MIN_BOX_WIDTH_PX = 28                            # Łapie auta z rozsądnej odległości, odrzucając mikroskopijny szum
 
 # Progi kolorów HSV (zbalansowane pod przepalone LED-y i gorsze oświetlenie)
@@ -64,7 +66,7 @@ P_NO_BLINK = 0.44                                # Umiarkowane wygaszanie w prze
 DECAY_RATE = 0.975                               # Nie zabija wyniku w krótkich przerwach między błyskami stroboskopu
 EVIDENCE_MIN = -2.5
 EVIDENCE_MAX = 6.0
-CONFIRMED_ON_THRESHOLD = 2.8                     # Złoty środek (~92% pewności)
+CONFIRMED_ON_THRESHOLD = 2.6                     # Złoty środek (~92% pewności)
 CONFIRMED_OFF_THRESHOLD = 0.95
 PRIOR_EMERGENCY_PROB = 0.05
 ASSESS_EVERY_N_FRAMES = 1
