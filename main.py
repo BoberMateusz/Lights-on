@@ -3,6 +3,19 @@ main.py - jeden punkt wejścia do całego projektu detekcji pojazdów uprzywilej
 
     YOLO26 (OpenVINO)  ->  tracker IoU  ->  analiza świateł (czerwone/niebieskie, Hz)
                        ->  EmergencyPipeline (dowody log-odds + histereza)  ->  HUD + JSON
+Have fun!
+Przykłady:
+    python main.py video/clip-01.mp4                       # podgląd, tempo "jak się da"
+    python main.py video/clip-01.mp4 --realtime            # podgląd w tempie nagrania
+    python main.py video/clip-01.mp4 --no-show -o wynik.mp4
+    python main.py 0                                       # kamera USB (indeks 0)
+    python main.py video/clip-01.mp4 -d CPU --grid 6 6
+
+Klawisze: q - wyjście, spacja - pauza, g - siatka komórek, m - maski kolorów.
+
+Wszystkie progi są w config.py. Ten plik niczego nie liczy sam - tylko spina
+VehicleDetector (detect_video.py), LightBlinkDetector (emergency_detector.py),
+EmergencyPipeline (pipeline.py) i json_exporter.py.
 """
 import argparse
 import json
@@ -156,6 +169,7 @@ def run(args) -> None:
                         frame_no += actual_skip
                     if end_of_video:
                         break
+
 
             ok, frame = cap.read()
             if not ok:

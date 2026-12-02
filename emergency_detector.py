@@ -259,20 +259,16 @@ def draw_vehicle(frame, v, grid=None):
                 cv2.rectangle(frame, (int(ax1 + j * cw), int(ay1 + i * ch)),
                               (int(ax1 + (j + 1) * cw), int(ay1 + (i + 1) * ch)), c, 1)
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    # pewność w % i słownie (bez polskich znaków - putText ich nie obsługuje)
     label = ("UPRZYWILEJOWANY " if v.state == "CONFIRMED" else "") + \
             f"#{v.track_id} {100 * v.confidence:.0f}% ({v.confidence_level})"
     cv2.putText(frame, label, (x1, max(15, y1 - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
-    if v.state == "CONFIRMED" and v.lamps and getattr(v, "yellow_box", None) is not None:
-        mx1, my1, mx2, my2 = map(int, v.yellow_box)
-        cv2.rectangle(frame, (mx1 - 4, my1 - 4), (mx2 + 4, my2 + 4), (0, 255, 255), 2)
 
-    for lx1, ly1, lx2, ly2, k, hz in v.lamps:
-        col = (0, 0, 255) if k == "r" else (255, 0, 0)
-        cv2.rectangle(frame, (lx1 - 2, ly1 - 2), (lx2 + 2, ly2 + 2), col, 2)
-        cv2.putText(frame, f"{hz}Hz", (lx1, ly2 + 14),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
+
+    if v.yellow_box is not None:
+        mx1, my1, mx2, my2 = map(int, v.yellow_box)
 
 
 class IouTracker:
