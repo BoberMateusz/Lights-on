@@ -154,8 +154,13 @@ class VehicleDetector:
 
         print(f"Kompilacja modelu na urządzeniu: {self.device}...")
         model = core.read_model(model=str(model_path))
+        model = core.read_model(model=str(model_path))
+        # Use the real input size of the loaded model instead of trusting config.INPUT_SIZE
+        in_shape = model.input(0).partial_shape
+        if in_shape[2].is_static and in_shape[3].is_static:
+            self.input_size = (in_shape[2].get_length(), in_shape[3].get_length())
+            print(f"Model input size: {self.input_size[1]}x{self.input_size[0]}")
         self.compiled_model = core.compile_model(model=model, device_name=self.device)
-        self.infer_request = self.compiled_model.create_infer_request()
         self.output_layer = self.compiled_model.output(0)
 
         self._cached_shape: tuple[int, int] | None = None
