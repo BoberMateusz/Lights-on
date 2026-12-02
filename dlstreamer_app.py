@@ -183,6 +183,7 @@ class DLStreamerEmergencyApp:
         debug: bool = False,
         selfcheck: bool = False,
         model_proc: Path | None = None,
+        buffer_order: str = "rgb",
     ):
         resolved_model = model_xml or ensure_openvino_model()
         if not resolved_model.is_file():
@@ -198,6 +199,7 @@ class DLStreamerEmergencyApp:
         self.max_frames = max_frames
         self.debug = debug
         self.selfcheck = selfcheck
+        self.buffer_order = buffer_order.lower()      # rgb | bgr | auto (trust the caps)
 
         self.analytics = TrafficAnalytics()
         self.analyzer = None
@@ -373,7 +375,11 @@ class DLStreamerEmergencyApp:
             return Gst.PadProbeReturn.OK
 
         try:
-            frame = buffer_to_bgr(map_info.data, map_info.size, W, H, fmt)
+            # Empirically the buffers arriving here are RGB-ordered in memory (the original
+            # code flipped them and the colours were right), so "rgb" is the default.
+            # Use --buffer-order bgr (or auto) if red and blue look swapped.
+            src_fmt = {"rgb": "RGB", "bgr": "BGR"}.get(self.buffer_order, fmt)
+            frame = buffer_to_bgr(map_info.data, map_info.size, W, H, src_fmt)
 
             # Night mode (same rule as the cv2 backend)
             if self.frame_no % 5 == 0:
@@ -528,6 +534,7 @@ def run_from_args(args) -> None:
         debug=getattr(args, "debug", False),
         selfcheck=getattr(args, "selfcheck", False),
         model_proc=getattr(args, "model_proc", None),
+        buffer_order=getattr(args, "buffer_order", "rgb"),
     )
     app.run()
 
@@ -549,6 +556,8 @@ def main():
     parser.add_argument("--selfcheck", action="store_true",
                         help="Compare gvainference with a reference OpenVINO run on a few frames")
     parser.add_argument("--model-proc", type=Path, default=None, help="Optional gvainference model-proc JSON")
+    parser.add_argument("--buffer-order", choices=["rgb", "bgr", "auto"], default="rgb",
+                        help="channel order of the buffers in the probe (swap if red/blue look inverted)")
     args = parser.parse_args()
 
     try:

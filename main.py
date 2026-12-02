@@ -283,6 +283,12 @@ def parse_args(argv=None):
     ap.add_argument("--no-json", action="store_true", help="bez zapisu JSON")
     ap.add_argument("--no-show", action="store_true", help="bez okna podglądu")
     ap.add_argument("--realtime", action="store_true", help="plik odtwarzany w tempie nagrania")
+    ap.add_argument("--debug", action="store_true", help="dlstreamer: draw every tracked vehicle")
+    ap.add_argument("--selfcheck", action="store_true",
+                    help="dlstreamer: compare gvainference with a reference OpenVINO run")
+    ap.add_argument("--model-proc", type=Path, default=None, help="dlstreamer: gvainference model-proc JSON")
+    ap.add_argument("--buffer-order", choices=["rgb", "bgr", "auto"], default="rgb",
+                    help="dlstreamer: channel order of the buffers (swap if red/blue look inverted)")
     ap.add_argument("--drop-frames", action="store_true",
                     help="with --realtime on a file: drop frames when too slow (default: process every frame)")
     ap.add_argument("--max-frames", type=int, default=0, help="zatrzymaj po N klatkach")
