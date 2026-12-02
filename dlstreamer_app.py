@@ -153,7 +153,6 @@ class DLStreamerEmergencyApp:
 
         self.frame_no = 0
         self.dropped_frames = 0
-        self.prev_pts: int | None = None
         self.prev_confirmed: set[int] = set()
         self.confirmed_log: dict[int, tuple[int, float]] = {}
         self.t_start: float | None = None
@@ -176,14 +175,14 @@ class DLStreamerEmergencyApp:
                 )
             src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
-        # W trybie realtime dodajemy queue leaky=downstream, aby NPU nie blokował zegara i pomijał spóźnione klatki
-        rt_queue = "queue max-size-buffers=1 leaky=downstream ! " if realtime else ""
+        cache_dir = Path("/tmp/ov_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
         pipeline_str = (
             f"{src_elem} ! "
-            f"{rt_queue}"
-            f"gvainference name=infer model={resolved_model} device={self.device} ! "
-            f"fakesink sync={'true' if realtime else 'false'}"
+            f"gvainference name=infer model={resolved_model} device={self.device} "
+            f"ie-config=CACHE_DIR={cache_dir} ! "
+            f"fakesink sync=false"
         )
 
         print(f"Źródło (DL Streamer): {source} | urządzenie: {self.device} | siatka: {self.grid}")
@@ -244,10 +243,11 @@ class DLStreamerEmergencyApp:
         if not self.no_show:
             disp_w = max(W, DISPLAY_WIDTH)
             disp_h = max(H, DISPLAY_HEIGHT)
+            # max-buffers=1 drop=true zapobiega kolejkowaniu ramek i lagowaniu wyświetlania
             disp_str = (
-                f"appsrc name=disp_src is-live=true format=time "
+                f"appsrc name=disp_src is-live=true max-buffers=1 drop=true format=time "
                 f"caps=video/x-raw,format=RGBA,width={W},height={H},framerate={fps_n}/{fps_d} ! "
-                f"videoscale ! video/x-raw,format=RGBA,width={disp_w},height={disp_h} ! "
+                f"videoscale method=0 ! video/x-raw,format=RGBA,width={disp_w},height={disp_h} ! "
                 f"videoconvert ! ximagesink sync=false"
             )
             self.display_pipeline = Gst.parse_launch(disp_str)
@@ -255,27 +255,33 @@ class DLStreamerEmergencyApp:
             self.display_pipeline.set_state(Gst.State.PLAYING)
 
     def _draw_hud(self, frame: np.ndarray, n_visible: int, emergency: bool) -> None:
-        h = frame.shape[0]
-        drop_info = f" | Stracone: {self.dropped_frames}" if self.realtime else ""
+        h, w = frame.shape[:2]
+        drop_info = f" | Drop: {self.dropped_frames}" if self.realtime else ""
         hud_text = (
-            f"Backend: DLStreamer | Device: {self.device} | "
-            f"FPS: {self.smooth_fps:.1f} | Pojazdy: {n_visible}{drop_info}"
+            f"DLStreamer ({self.device}) | FPS: {self.smooth_fps:.1f} | "
+            f"Auta: {n_visible}{drop_info}"
         )
-        (tw, _), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-        cv2.rectangle(frame, (10, 10), (26 + tw, 44), (20, 20, 20), -1)
-        cv2.putText(frame, hud_text, (18, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 180), 2)
+
+        # Automatyczne dopasowanie skali czcionki, aby pasek NIGDY nie wyjeżdżał poza szerokość wideo
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        thickness = 2 if w >= 960 else 1
+        font_scale = 0.6
+        (tw, th), _ = cv2.getTextSize(hud_text, font, font_scale, thickness)
+        max_bar_w = int(w * 0.94)
+        if tw + 16 > max_bar_w:
+            font_scale = max(0.35, font_scale * (max_bar_w - 16) / max(1, tw))
+            (tw, th), _ = cv2.getTextSize(hud_text, font, font_scale, thickness)
+
+        pad_x = 8
+        bar_h = th + 16
+        cv2.rectangle(frame, (8, 8), (8 + tw + 2 * pad_x, 8 + bar_h), (20, 20, 20), -1)
+        cv2.putText(frame, hud_text, (8 + pad_x, 8 + th + 6), font, font_scale, (0, 255, 180), thickness)
 
         if emergency:
-            cv2.rectangle(frame, (10, h - 50), (330, h - 10), (0, 0, 200), -1)
-            cv2.putText(
-                frame,
-                "POJAZD UPRZYWILEJOWANY",
-                (18, h - 22),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (255, 255, 255),
-                2,
-            )
+            alert_text = "POJAZD UPRZYWILEJOWANY"
+            (atw, ath), _ = cv2.getTextSize(alert_text, font, font_scale, thickness)
+            cv2.rectangle(frame, (8, h - ath - 22), (8 + atw + 2 * pad_x, h - 8), (0, 0, 200), -1)
+            cv2.putText(frame, alert_text, (8 + pad_x, h - 15), font, font_scale, (255, 255, 255), thickness)
 
     def _on_frame_probe(self, pad, info):
         if self._stop_requested:
@@ -294,16 +300,6 @@ class DLStreamerEmergencyApp:
         _, W = struct.get_int("width")
         _, H = struct.get_int("height")
         self._init_logic_from_caps(caps, W, H)
-
-        # Wykrywanie pominiętych/straconych klatek na podstawie PTS z GStreamera
-        pts = buffer.pts
-        if pts != Gst.CLOCK_TIME_NONE:
-            if self.prev_pts is not None and pts > self.prev_pts:
-                frame_period_ns = 1e9 / max(1.0, self.fps)
-                gap_frames = round((pts - self.prev_pts) / frame_period_ns) - 1
-                if gap_frames > 0:
-                    self.dropped_frames += int(gap_frames)
-            self.prev_pts = pts
 
         gva_frame = gstgva.VideoFrame(buffer, caps)
 
@@ -384,6 +380,18 @@ class DLStreamerEmergencyApp:
             buffer.unmap(map_info)
 
         self.frame_no += 1
+
+        # Synchronizacja realtime i zliczanie opóźnionych/straconych klatek bez blokowania dekodera
+        if self.realtime and self.t_start is not None:
+            expected_t = self.t_start + (self.frame_no / max(1.0, self.fps))
+            now_after = time.perf_counter()
+            if expected_t > now_after:
+                time.sleep(expected_t - now_after)
+            else:
+                lag_frames = int((now_after - expected_t) * self.fps)
+                if lag_frames > self.dropped_frames:
+                    self.dropped_frames = lag_frames
+
         if self.max_frames and self.frame_no >= self.max_frames:
             self._stop_requested = True
             self.gst_pipeline.send_event(Gst.Event.new_eos())
