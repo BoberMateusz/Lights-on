@@ -3,7 +3,7 @@ main.py - jeden punkt wejścia do całego projektu detekcji pojazdów uprzywilej
 
     YOLO26 (OpenVINO)  ->  tracker IoU  ->  analiza świateł (czerwone/niebieskie, Hz)
                        ->  EmergencyPipeline (dowody log-odds + histereza)  ->  HUD + JSON
-
+Have fun!
 Przykłady:
     python main.py video/clip-01.mp4                       # podgląd, tempo "jak się da"
     python main.py video/clip-01.mp4 --realtime            # podgląd w tempie nagrania
@@ -86,7 +86,7 @@ def open_source(source: str):
     """Zwraca (cap, is_live). Kamera = same cyfry, inaczej plik wideo."""
     if source.isdigit():
         cap, live = cv2.VideoCapture(int(source)), True
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always fetch the latest camera frame
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     else:
         path = Path(source)
         if not path.is_file() or path.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
@@ -126,8 +126,6 @@ def run(args) -> None:
     detector = build_detector(args)
     analyzer = build_analyzer(fps, grid)
     pipeline = build_pipeline(analyzer, fps)
-    # ID nadajemy własnym trackerem (niezależnie od klasy: YOLO często zmienia
-    # klasę vana car/bus/truck, co przy trackerze per-klasa gubiłoby historię migania)
     iou_tracker = IouTracker(max_missing=max(3, int(fps / 3)), smooth=0.3)
 
     writer = None
@@ -138,21 +136,20 @@ def run(args) -> None:
     json_file = None
     if not args.no_json and config.ENABLE_JSON_OUTPUT and config.SAVE_JSON_TO_FILE:
         json_path = args.json or config.OUTPUT_JSON_PATH
-        json_file = open(json_path, "w", encoding="utf-8", buffering=1)   # JSONL, 1 linia = 1 klatka
+        json_file = open(json_path, "w", encoding="utf-8", buffering=1)
 
-    night_mode_on = args.conf is None            # jawne -c wyłącza automatyczny tryb nocny
+    night_mode_on = args.conf is None
     base_conf = detector.conf_threshold
     paused, show_grid, show_masks = False, False, False
-    frame_no, prev_confirmed = 0, set()
-    confirmed_log = {}                           # track_id -> (pierwsza klatka, max pewność)
+    confirmed_log = {}
     t_start, t_prev, smooth_fps = None, None, 0.0
 
     print(f"Źródło: {args.source} ({fps:.1f} FPS, {'kamera' if live else 'plik'}) | "
           f"urządzenie: {detector.device} | siatka: {grid}")
     try:
         while True:
-            # 1. Skip frames if computation fell behind wall-clock time
-            if t_start is not None and not paused:
+            # 1. Pomijanie klatek w trybie --realtime / live, jeśli obliczenia nie nadążają
+            if t_start is not None and not paused and (live or args.realtime):
                 expected_frame = int((time.perf_counter() - t_start) * fps)
                 skip = max(0, expected_frame - frame_no)
                 if skip > 0:
@@ -172,8 +169,7 @@ def run(args) -> None:
                         frame_no += actual_skip
                     if end_of_video:
                         break
-                    pipeline.hold(skip)  # keep blink Hz time-axis accurate
-                    frame_no += skip
+
 
             ok, frame = cap.read()
             if not ok:
@@ -189,7 +185,7 @@ def run(args) -> None:
                 night = float(gray.mean()) < config.NIGHT_BRIGHTNESS_LIMIT
                 detector.conf_threshold = config.NIGHT_CONF_THRESHOLD if night else base_conf
 
-            # Detekcja i analiza świateł
+            # Detekcja i analiza świateł (team_boxes rozszerza boxy wg BOX_MARGIN_X/Y)
             _, stats, _ = detector.process_frame(frame)
             boxes = team_boxes(stats, detector, iou_tracker, frame.shape)
             vehicles = pipeline.process(frame, list(boxes.items()))
@@ -213,7 +209,7 @@ def run(args) -> None:
                                      separators=(",", ":"))
                 json_file.write(compact + "\n")
 
-            # Rysowanie i synchronizacja zegara (program nigdy nie przyspiesza)
+            # Rysowanie i synchronizacja zegara
             target_time = t_start + (frame_no + 1) / fps
 
             if writer is not None or not args.no_show:
@@ -243,8 +239,10 @@ def run(args) -> None:
                         m[red > 0], m[blue > 0] = (0, 0, 255), (255, 0, 0)
                         cv2.imshow("maski", m)
 
-                    # Czekaj w waitKey dokładnie tyle, ile zostało do kolejnej klatki
-                    wait_ms = max(1, int((target_time - time.perf_counter()) * 1000))
+                    if live or args.realtime:
+                        wait_ms = max(1, int((target_time - time.perf_counter()) * 1000))
+                    else:
+                        wait_ms = 1
                     key = cv2.waitKey(0 if paused else wait_ms) & 0xFF
                     if key == ord("q"):
                         break
@@ -258,10 +256,8 @@ def run(args) -> None:
                             cv2.destroyWindow("maski")
 
             if paused:
-                # Przesuń zegar podczas pauzy, żeby po wznowieniu nie pominąć klatek
                 t_start = time.perf_counter() - (frame_no + 1) / fps
-            elif args.no_show:
-                # Tryb bez okna: śpij do czasu kolejnej klatki
+            elif args.no_show and (live or args.realtime):
                 time.sleep(max(0.0, target_time - time.perf_counter()))
 
             frame_no += 1
@@ -292,6 +288,8 @@ def run(args) -> None:
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description="Detekcja pojazdów uprzywilejowanych i ich świateł.")
     ap.add_argument("source", help="plik wideo (.mp4/.avi/.mov/.mkv) albo indeks kamery, np. 0")
+    ap.add_argument("-b", "--backend", choices=["cv2", "dlstreamer"], default="cv2",
+                    help="silnik przetwarzania: cv2 (domyślny) lub dlstreamer")
     ap.add_argument("-o", "--output", type=Path, help="zapis podglądu do pliku .mp4")
     ap.add_argument("-d", "--device", default=config.OPENVINO_DEVICE,
                     help="OpenVINO: AUTO / GPU / CPU / NPU (domyślnie z config.py)")
@@ -308,7 +306,12 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
-    run(parse_args(argv))
+    args = parse_args(argv)
+    if args.backend == "dlstreamer":
+        from dlstreamer_app import run_from_args
+        run_from_args(args) 
+    else:
+        run(args)
 
 
 if __name__ == "__main__":
