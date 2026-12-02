@@ -32,6 +32,7 @@ class Vehicle:
     state: str = "UNKNOWN"           # UNKNOWN / CONFIRMED
     last_p: float = 0.5              # ostatnia ocena okna
     lamps: list = field(default_factory=list)        # [(x1, y1, x2, y2, 'r'/'b', Hz)]
+    yellow_box: tuple = None                         # (x1, y1, x2, y2) obejmujący wykryte lampy
     blink_cells: list = field(default_factory=list)  # do debugowania
     analyzed_box: tuple = None       # box z marginesem, w którym liczono siatkę
     first_seen: int = 0
@@ -205,6 +206,17 @@ class EmergencyPipeline:
                 v.state = "CONFIRMED"
             elif v.state == "CONFIRMED" and v.evidence < self.off_thr:
                 v.state = "UNKNOWN"
+
+        for v in self.vehicles.values():
+            if v.state == "CONFIRMED" and v.lamps:
+                v.yellow_box = (
+                    min(l[0] for l in v.lamps),
+                    min(l[1] for l in v.lamps),
+                    max(l[2] for l in v.lamps),
+                    max(l[3] for l in v.lamps),
+                )
+            else:
+                v.yellow_box = None
 
         # --- D: sprzątanie aut, których dawno nie widać
         for tid in [t for t, v in self.vehicles.items()

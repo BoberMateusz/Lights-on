@@ -18,7 +18,8 @@ def build_frame_json(frame_id: int, pipeline_vehicles: list) -> str:
         for v in target_list:
             vehicles_output.append({
                 "confidence": round(float(v.confidence), 4),
-                "box_2d": [int(x) for x in v.box]  # [x_min, y_min, x_max, y_max]
+                "box_2d": [int(x) for x in v.box],  # [x_min, y_min, x_max, y_max]
+                "yellow_box_2d": [int(x) for x in v.yellow_box] if v.yellow_box else None,
             })
 
     output_data = {
