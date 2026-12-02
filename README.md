@@ -78,11 +78,6 @@ By combining modern object detection (**YOLO26** running via **Intel OpenVINO IR
 
 ## Usage
 
-### 1. Image Vehicle Detection
-Detect vehicles in static `.jpg` or `.png` files using OpenVINO:
-```bash
-python detect_cars.py path/to/image.jpg --device AUTO --conf 0.40 --show
-```
 
 ### 2. Video Processing & Emergency Detection
 Run real-time vehicle and emergency light detection on a video file or live webcam:

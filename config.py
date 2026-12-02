@@ -6,7 +6,7 @@ from pathlib import Path
 # =========================================================================
 # 1. MODEL & DEVICE SETTINGS
 # =========================================================================
-MODEL_NAME = "yolo26s.pt"                       # Model bazowy YOLO: yolo26n.pt, yolo26s.pt
+MODEL_NAME = "yolo26s.pt"                       # Model bazowy YOLO: yolo26s.pt, yolo26s.pt
 MODEL_DIR = Path("yolo26s_openvino_model")
 MODEL_XML = MODEL_DIR / "yolo26s.xml"
 OPENVINO_DEVICE = "NPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
