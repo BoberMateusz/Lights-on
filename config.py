@@ -19,7 +19,7 @@ TARGET_CLASSES = {2, 3, 5, 7}
 # =========================================================================
 # 2. CONFIDENCE & DETECTION THRESHOLDS
 # =========================================================================
-BASE_CONF_THRESHOLD = 0.20                       # Kompromis między łapaniem aut z daleka a brakiem śmieci w tle
+BASE_CONF_THRESHOLD = 0.45                       # Kompromis między łapaniem aut z daleka a brakiem śmieci w tle
 NIGHT_CONF_THRESHOLD = 0.11
 NIGHT_BRIGHTNESS_LIMIT = 75.0
 IOU_NMS_THRESHOLD = 0.45
