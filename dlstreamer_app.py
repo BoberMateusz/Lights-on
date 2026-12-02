@@ -1,6 +1,6 @@
 """
 dlstreamer_app.py - potok Intel DL Streamer (GStreamer + OpenVINO)
-zintegrowany z analizą świateł (LightBlinkDetector + EmergencyPipeline) i JSON.
+zintegrowany z analizą świateł (LightBlinkDetector + EmergencyPipeline), podglądem HUD i JSON.
 """
 import argparse
 import json
@@ -72,6 +72,8 @@ class DLStreamerEmergencyApp:
         self.pipeline: EmergencyPipeline | None = None
         self.iou_tracker: IouTracker | None = None
         self.writer: cv2.VideoWriter | None = None
+        self.display_pipeline: Gst.Pipeline | None = None
+        self.appsrc = None
         self.fps = 30.0
 
         self.frame_no = 0
@@ -97,16 +99,11 @@ class DLStreamerEmergencyApp:
                 )
             src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
-        if no_show:
-            sink_str = "fakesink sync=false"
-        else:
-            sink_str = "gvawatermark ! videoconvert ! ximagesink sync=false"
-
         pipeline_str = (
             f"{src_elem} ! "
             f"gvadetect name=detector model={resolved_model} device={self.device} threshold={self.conf_threshold} ! "
             f"gvatrack name=tracker tracking-type=short-term-imageless ! "
-            f"{sink_str}"
+            f"fakesink sync={'true' if realtime else 'false'}"
         )
 
         print(f"Źródło (DL Streamer): {source} | urządzenie: {self.device} | siatka: {self.grid}")
@@ -125,6 +122,8 @@ class DLStreamerEmergencyApp:
         ok_fps, fps_n, fps_d = struct.get_fraction("framerate")
         if ok_fps and fps_n > 0 and fps_d > 0:
             self.fps = fps_n / fps_d
+        else:
+            fps_n, fps_d = 30, 1
 
         self.analyzer = LightBlinkDetector(
             fps=self.fps,
@@ -161,6 +160,17 @@ class DLStreamerEmergencyApp:
                 self.fps,
                 (W, H),
             )
+
+        # Osobny potok wyświetlający wyrenderowaną klatkę BGR z konturami draw_vehicle + HUD
+        if not self.no_show:
+            disp_str = (
+                f"appsrc name=disp_src is-live=true format=time "
+                f"caps=video/x-raw,format=BGR,width={W},height={H},framerate={fps_n}/{fps_d} ! "
+                f"videoconvert ! ximagesink sync=false"
+            )
+            self.display_pipeline = Gst.parse_launch(disp_str)
+            self.appsrc = self.display_pipeline.get_by_name("disp_src")
+            self.display_pipeline.set_state(Gst.State.PLAYING)
 
     def _draw_hud(self, frame: np.ndarray, n_visible: int, emergency: bool) -> None:
         h = frame.shape[0]
@@ -273,12 +283,18 @@ class DLStreamerEmergencyApp:
             self.smooth_fps = inst_fps if not self.smooth_fps else (0.9 * self.smooth_fps + 0.1 * inst_fps)
             self.t_prev = t_now
 
-            if self.writer is not None:
-                vis = frame.copy()
+            # Renderujemy ramki i HUD identycznie jak w cv2
+            if self.writer is not None or self.appsrc is not None:
+                vis = np.ascontiguousarray(frame.copy())
                 for v in visible:
                     draw_vehicle(vis, v, None)
                 self._draw_hud(vis, len(visible), bool(confirmed))
-                self.writer.write(vis)
+
+                if self.writer is not None:
+                    self.writer.write(vis)
+                if self.appsrc is not None:
+                    out_buf = Gst.Buffer.new_wrapped(vis.tobytes())
+                    self.appsrc.emit("push-buffer", out_buf)
         finally:
             buffer.unmap(map_info)
 
@@ -320,6 +336,8 @@ class DLStreamerEmergencyApp:
             pass
         finally:
             self.gst_pipeline.set_state(Gst.State.NULL)
+            if self.display_pipeline is not None:
+                self.display_pipeline.set_state(Gst.State.NULL)
             if self.writer is not None:
                 self.writer.release()
             if self.json_file is not None:
