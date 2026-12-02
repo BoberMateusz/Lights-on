@@ -1,6 +1,6 @@
 """
 dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
-z pełną zgodnością wizualną i logiką detekcji 1:1 względem wariantu OpenCV (cv2).
+z pełną zgodnością wizualną, dużym oknem 1280x720 i logiką detekcji 1:1 względem cv2.
 """
 import argparse
 import inspect
@@ -26,6 +26,9 @@ from json_exporter import build_frame_json
 from pipeline import EmergencyPipeline
 
 Gst.init(None)
+
+WINDOW_W = 1280
+WINDOW_H = 720
 
 
 def resolve_openvino_device(requested: str) -> str:
@@ -198,7 +201,6 @@ class DLStreamerEmergencyApp:
         else:
             fps_n, fps_d = 30, 1
 
-        # Przekazujemy komplet parametrów z config.py (identycznie jak w cv2)
         detector_kwargs = {
             "fps": self.fps,
             "window_seconds": config.WINDOW_SECONDS,
@@ -242,11 +244,15 @@ class DLStreamerEmergencyApp:
             )
 
         if not self.no_show:
-            # Natywna rozdzielczość (W, H) jak w cv2 + RGBA 1:1 bez zamiany kolorów
+            # Zachowujemy proporcje wideo i powiększamy okno do min. 1280x720 (jak w cv2)
+            scale = max(WINDOW_W / float(W), WINDOW_H / float(H), 1.0)
+            disp_w = int(round(W * scale))
+            disp_h = int(round(H * scale))
             disp_str = (
                 f"appsrc name=disp_src is-live=true format=time "
                 f"caps=video/x-raw,format=RGBA,width={W},height={H},framerate={fps_n}/{fps_d} ! "
                 f"queue max-size-buffers=2 leaky=downstream ! "
+                f"videoscale method=0 ! video/x-raw,format=RGBA,width={disp_w},height={disp_h} ! "
                 f"videoconvert ! ximagesink sync=false"
             )
             self.display_pipeline = Gst.parse_launch(disp_str)
