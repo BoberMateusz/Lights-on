@@ -28,28 +28,14 @@ Gst.init(None)
 
 
 def resolve_openvino_device(requested: str) -> str:
-    """Dobiera dostępne urządzenie OpenVINO (GPU / NPU / CPU) wewnątrz kontenera."""
     available = ov.Core().available_devices
     req = requested.upper()
-
     if req == "AUTO":
         return "GPU" if any(d.startswith("GPU") for d in available) else "CPU"
     if req != "CPU" and not any(d.split(".")[0] == req for d in available):
         print(f"Uwaga: urządzenie {req} niedostępne (jest: {available}), przełączam na CPU.")
         return "CPU"
     return req
-
-
-def build_video_encoder_branch(output_path: Path) -> str:
-    """Buduje gałąź zapisu wideo MP4 zgodną z dostępnymi wtyczkami GStreamer."""
-    if Gst.ElementFactory.find("x264enc") is not None:
-        enc = "x264enc tune=zerolatency speed-preset=ultrafast"
-    elif Gst.ElementFactory.find("avenc_mpeg4") is not None:
-        enc = "avenc_mpeg4"
-    else:
-        raise RuntimeError("Brak kodeka x264enc lub avenc_mpeg4 w środowisku GStreamer.")
-
-    return f"queue ! videoconvert ! {enc} ! mp4mux ! filesink location={output_path} sync=false"
 
 
 class DLStreamerEmergencyApp:
@@ -76,6 +62,7 @@ class DLStreamerEmergencyApp:
         self.device = resolve_openvino_device(device)
         self.conf_threshold = threshold if threshold is not None else config.BASE_CONF_THRESHOLD
         self.grid = tuple(grid)
+        self.output_path = output_path
         self.no_show = no_show
         self.realtime = realtime
         self.max_frames = max_frames
@@ -84,6 +71,7 @@ class DLStreamerEmergencyApp:
         self.analyzer: LightBlinkDetector | None = None
         self.pipeline: EmergencyPipeline | None = None
         self.iou_tracker: IouTracker | None = None
+        self.writer: cv2.VideoWriter | None = None
         self.fps = 30.0
 
         self.frame_no = 0
@@ -94,13 +82,11 @@ class DLStreamerEmergencyApp:
         self.smooth_fps = 0.0
         self._stop_requested = False
 
-        # Plik JSONL (identyczny schemat jak w main.py)
         self.json_file = None
         if not no_json and config.ENABLE_JSON_OUTPUT and config.SAVE_JSON_TO_FILE:
             out_json = json_path or config.OUTPUT_JSON_PATH
             self.json_file = open(out_json, "w", encoding="utf-8", buffering=1)
 
-        # Źródło wideo (wymuszamy format BGRx / BGR przed gvadetect, aby Python miał bezpośredni dostęp do BGR)
         if source.isdigit():
             src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! video/x-raw,format=BGR"
         else:
@@ -111,25 +97,16 @@ class DLStreamerEmergencyApp:
                 )
             src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
-        sync_flag = "true" if realtime else "false"
-        display_sink = f"fakesink sync={sync_flag}" if no_show else f"videoconvert ! autovideosink sync={sync_flag}"
-
-        if output_path is not None:
-            record_branch = build_video_encoder_branch(output_path)
-            sink_pipeline = (
-                f"tee name=t "
-                f"t. ! queue ! {display_sink} "
-                f"t. ! {record_branch}"
-            )
+        if no_show:
+            sink_str = "fakesink sync=false"
         else:
-            sink_pipeline = display_sink
+            sink_str = "gvawatermark ! videoconvert ! ximagesink sync=false"
 
-        # gvadetect + gvatrack; rysowanie wykonujemy w Pythonie (draw_vehicle + HUD) identycznie jak w cv2
         pipeline_str = (
             f"{src_elem} ! "
             f"gvadetect name=detector model={resolved_model} device={self.device} threshold={self.conf_threshold} ! "
             f"gvatrack name=tracker tracking-type=short-term-imageless ! "
-            f"{sink_pipeline}"
+            f"{sink_str}"
         )
 
         print(f"Źródło (DL Streamer): {source} | urządzenie: {self.device} | siatka: {self.grid}")
@@ -141,13 +118,12 @@ class DLStreamerEmergencyApp:
         src_pad = tracker_elem.get_static_pad("src")
         src_pad.add_probe(Gst.PadProbeType.BUFFER, self._on_frame_probe)
 
-    def _init_logic_from_caps(self, video_info) -> None:
-        """Leniwa inicjalizacja analizatora świateł po odczytaniu realnego FPS ze strumienia."""
+    def _init_logic_from_caps(self, caps, W: int, H: int) -> None:
         if self.pipeline is not None:
             return
-        fps_n = getattr(video_info, "fps_n", 30)
-        fps_d = getattr(video_info, "fps_d", 1)
-        if fps_n > 0 and fps_d > 0:
+        struct = caps.get_structure(0)
+        ok_fps, fps_n, fps_d = struct.get_fraction("framerate")
+        if ok_fps and fps_n > 0 and fps_d > 0:
             self.fps = fps_n / fps_d
 
         self.analyzer = LightBlinkDetector(
@@ -177,6 +153,14 @@ class DLStreamerEmergencyApp:
             prior=config.PRIOR_EMERGENCY_PROB,
         )
         self.iou_tracker = IouTracker(max_missing=max(3, int(self.fps / 3)), smooth=0.3)
+
+        if self.output_path is not None:
+            self.writer = cv2.VideoWriter(
+                str(self.output_path),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                self.fps,
+                (W, H),
+            )
 
     def _draw_hud(self, frame: np.ndarray, n_visible: int, emergency: bool) -> None:
         h = frame.shape[0]
@@ -208,86 +192,95 @@ class DLStreamerEmergencyApp:
         if self.t_start is None:
             self.t_start = self.t_prev = now
 
-        with gstgva.util.GST_PAD_PROBE_INFO_BUFFER(info) as buffer:
-            caps = pad.get_current_caps()
-            gva_frame = gstgva.VideoFrame(buffer, caps)
-            vinfo = gva_frame.video_info()
-            self._init_logic_from_caps(vinfo)
+        buffer = info.get_buffer()
+        if buffer is None:
+            return Gst.PadProbeReturn.OK
 
-            H, W = vinfo.height, vinfo.width
+        caps = pad.get_current_caps()
+        struct = caps.get_structure(0)
+        _, W = struct.get_int("width")
+        _, H = struct.get_int("height")
+        self._init_logic_from_caps(caps, W, H)
 
-            # 1. Wyciągamy tablicę NumPy BGR bez dodatkowego kopiowania z bufora GStreamer
-            with gva_frame.data() as raw_frame:
-                frame = raw_frame.reshape((H, W, 3))
+        gva_frame = gstgva.VideoFrame(buffer, caps)
 
-                # 2. Pobieramy detekcje z gvadetect + gvatrack
-                detections: list[dict] = []
-                raw_boxes: list[tuple[float, float, float, float]] = []
+        ok_map, map_info = buffer.map(Gst.MapFlags.READ)
+        if not ok_map:
+            return Gst.PadProbeReturn.OK
 
-                for roi in gva_frame.regions():
-                    cid = roi.label_id()
-                    if cid not in ALLOWED_CLASSES:
-                        mapped_id = ALLOWED_LABELS.get((roi.label() or "").lower())
-                        if mapped_id is None:
-                            continue
-                        cid = mapped_id
+        try:
+            stride = map_info.size // H
+            raw_2d = np.frombuffer(map_info.data, dtype=np.uint8).reshape((H, stride))
+            frame = raw_2d[:, : W * 3].reshape((H, W, 3))
 
-                    rect = roi.rect()
-                    x1, y1 = float(rect.x), float(rect.y)
-                    x2, y2 = float(rect.x + rect.w), float(rect.y + rect.h)
+            detections: list[dict] = []
+            raw_boxes: list[tuple[float, float, float, float]] = []
 
-                    if _own_car(x1, y1, x2, y2, W, H):
+            for roi in gva_frame.regions():
+                cid = roi.label_id()
+                if cid not in ALLOWED_CLASSES:
+                    mapped_id = ALLOWED_LABELS.get((roi.label() or "").lower())
+                    if mapped_id is None:
                         continue
+                    cid = mapped_id
 
-                    raw_boxes.append((x1, y1, x2, y2))
-                    detections.append(
-                        {
-                            "track_id": roi.object_id(),
-                            "class_id": cid,
-                            "bbox": (int(x1), int(y1), int(x2), int(y2)),
-                            "confidence": roi.confidence(),
-                        }
+                rect = roi.rect()
+                x1, y1 = float(rect.x), float(rect.y)
+                x2, y2 = float(rect.x + rect.w), float(rect.y + rect.h)
+
+                if _own_car(x1, y1, x2, y2, W, H):
+                    continue
+
+                raw_boxes.append((x1, y1, x2, y2))
+                detections.append(
+                    {
+                        "track_id": roi.object_id(),
+                        "class_id": cid,
+                        "bbox": (int(x1), int(y1), int(x2), int(y2)),
+                        "confidence": roi.confidence(),
+                    }
+                )
+
+            self.analytics.update(detections)
+            tracked_boxes = self.iou_tracker.update(raw_boxes)
+
+            vehicles = self.pipeline.process(frame, list(tracked_boxes.items()))
+            visible = [v for v in vehicles if v.last_seen == self.pipeline.frame_idx - 1]
+            confirmed = [v for v in visible if v.state == "CONFIRMED"]
+
+            ids = {v.track_id for v in confirmed}
+            for v in confirmed:
+                first, best = self.confirmed_log.get(v.track_id, (self.frame_no, 0.0))
+                self.confirmed_log[v.track_id] = (first, max(best, v.confidence))
+                if v.track_id not in self.prev_confirmed:
+                    print(
+                        f"[klatka {self.frame_no}, {self.frame_no / self.fps:.1f}s] "
+                        f"UPRZYWILEJOWANY #{v.track_id} pewność {v.confidence:.0%}"
                     )
+            for tid in self.prev_confirmed - ids:
+                print(f"[klatka {self.frame_no}, {self.frame_no / self.fps:.1f}s] koniec sygnału #{tid}")
+            self.prev_confirmed = ids
 
-                self.analytics.update(detections)
-                tracked_boxes = self.iou_tracker.update(raw_boxes)
+            if self.json_file is not None:
+                compact = json.dumps(
+                    json.loads(build_frame_json(self.frame_no, visible)),
+                    separators=(",", ":"),
+                )
+                self.json_file.write(compact + "\n")
 
-                # 3. Analiza stroboskopowa i histereza (identyczna jak w main.py)
-                vehicles = self.pipeline.process(frame, list(tracked_boxes.items()))
-                visible = [v for v in vehicles if v.last_seen == self.pipeline.frame_idx - 1]
-                confirmed = [v for v in visible if v.state == "CONFIRMED"]
+            t_now = time.perf_counter()
+            inst_fps = 1.0 / max(1e-6, t_now - self.t_prev)
+            self.smooth_fps = inst_fps if not self.smooth_fps else (0.9 * self.smooth_fps + 0.1 * inst_fps)
+            self.t_prev = t_now
 
-                # 4. Zdarzenia w konsoli
-                ids = {v.track_id for v in confirmed}
-                for v in confirmed:
-                    first, best = self.confirmed_log.get(v.track_id, (self.frame_no, 0.0))
-                    self.confirmed_log[v.track_id] = (first, max(best, v.confidence))
-                    if v.track_id not in self.prev_confirmed:
-                        print(
-                            f"[klatka {self.frame_no}, {self.frame_no / self.fps:.1f}s] "
-                            f"UPRZYWILEJOWANY #{v.track_id} pewność {v.confidence:.0%}"
-                        )
-                for tid in self.prev_confirmed - ids:
-                    print(f"[klatka {self.frame_no}, {self.frame_no / self.fps:.1f}s] koniec sygnału #{tid}")
-                self.prev_confirmed = ids
-
-                # 5. Zapis JSONL
-                if self.json_file is not None:
-                    compact = json.dumps(
-                        json.loads(build_frame_json(self.frame_no, visible)),
-                        separators=(",", ":"),
-                    )
-                    self.json_file.write(compact + "\n")
-
-                # 6. Rysowanie ramek i HUD bezpośrednio w buforze klatki (trafia do MP4 i okna)
-                t_now = time.perf_counter()
-                inst_fps = 1.0 / max(1e-6, t_now - self.t_prev)
-                self.smooth_fps = inst_fps if not self.smooth_fps else (0.9 * self.smooth_fps + 0.1 * inst_fps)
-                self.t_prev = t_now
-
+            if self.writer is not None:
+                vis = frame.copy()
                 for v in visible:
-                    draw_vehicle(frame, v, None)
-                self._draw_hud(frame, len(visible), bool(confirmed))
+                    draw_vehicle(vis, v, None)
+                self._draw_hud(vis, len(visible), bool(confirmed))
+                self.writer.write(vis)
+        finally:
+            buffer.unmap(map_info)
 
         self.frame_no += 1
         if self.max_frames and self.frame_no >= self.max_frames:
@@ -307,17 +300,28 @@ class DLStreamerEmergencyApp:
                 loop.quit()
             elif t == Gst.MessageType.ERROR:
                 err, debug = message.parse_error()
-                print(f"Błąd GStreamer: {err} ({debug})", file=sys.stderr)
+                print(f"Błąd GStreamer: {err}\nSzczegóły: {debug}", file=sys.stderr)
                 loop.quit()
 
         bus.connect("message", on_message)
-        self.gst_pipeline.set_state(Gst.State.PLAYING)
+
+        def start_pipeline():
+            ret = self.gst_pipeline.set_state(Gst.State.PLAYING)
+            if ret == Gst.StateChangeReturn.FAILURE:
+                print("Błąd: nie udało się uruchomić potoku GStreamer (PLAYING).", file=sys.stderr)
+                loop.quit()
+            return False
+
+        GLib.idle_add(start_pipeline)
+
         try:
             loop.run()
         except KeyboardInterrupt:
             pass
         finally:
             self.gst_pipeline.set_state(Gst.State.NULL)
+            if self.writer is not None:
+                self.writer.release()
             if self.json_file is not None:
                 self.json_file.close()
 
@@ -332,7 +336,6 @@ class DLStreamerEmergencyApp:
 
 
 def run_from_args(args) -> None:
-    """Adapter umożliwiający wywołanie z poziomu main.py."""
     app = DLStreamerEmergencyApp(
         source=args.source,
         model_xml=getattr(args, "model", None),
