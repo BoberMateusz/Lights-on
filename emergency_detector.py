@@ -265,10 +265,9 @@ def draw_vehicle(frame, v, grid=None):
     cv2.putText(frame, label, (x1, max(15, y1 - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
 
-
-
     if v.yellow_box is not None:
         mx1, my1, mx2, my2 = map(int, v.yellow_box)
+        cv2.rectangle(frame, (mx1 - 4, my1 - 4), (mx2 + 4, my2 + 4), (0, 255, 255), 2)
 
 
 class IouTracker:
