@@ -3,10 +3,10 @@ from pathlib import Path
 # =========================================================================
 # 1. MODEL & DEVICE SETTINGS
 # =========================================================================
-MODEL_NAME = "yolo26m.pt"                       # Model bazowy YOLO: wersja Medium
-MODEL_DIR = Path("yolo26m_openvino_model")       # Katalog z przekonwertowanym modelem OpenVINO dla wersji M
-MODEL_XML = MODEL_DIR / "yolo26m.xml"            # Plik wag OpenVINO XML dla Medium
-OPENVINO_DEVICE = "GPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
+MODEL_NAME = "yolo26s.pt"                       # Model bazowy YOLO: wersja Medium
+MODEL_DIR = Path("yolo26s_openvino_model")       # Katalog z przekonwertowanym modelem OpenVINO dla wersji M
+MODEL_XML = MODEL_DIR / "yolo26s.xml"            # Plik wag OpenVINO XML dla Medium
+OPENVINO_DEVICE = "NPU"                          # Domyślne urządzenie OpenVINO: GPU / CPU / NPU / AUTO
 INPUT_SIZE = (736, 1280)                         # (height, width) of the network input; larger = better for distant cars. Delete the old *_openvino_model folder after changing!
 
 # Klucze COCO mapowane do jednolitej kategorii 'Vehicle'
