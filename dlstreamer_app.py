@@ -1,6 +1,6 @@
 """
 dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
-z pełną zgodnością wizualną, dużym oknem 1280x720 i logiką detekcji 1:1 względem cv2.
+z trybem nocnym (CLAHE + NIGHT_CONF_THRESHOLD), filtrowaniem containment i pełną zgodnością z cv2.
 """
 import argparse
 import inspect
@@ -40,6 +40,37 @@ def resolve_openvino_device(requested: str) -> str:
         print(f"Uwaga: urządzenie {req} niedostępne (jest: {available}), przełączam na CPU.")
         return "CPU"
     return req
+
+
+def filter_contained_boxes(
+    boxes: list[tuple[float, float, float, float, float, int]],
+    containment_thr: float = config.CONTAINMENT_THRESHOLD,
+) -> list[tuple[float, float, float, float, float, int]]:
+    """Usuwa mniejsze ramki zawierające się w >70% wewnątrz większych (identycznie jak w cv2)."""
+    if len(boxes) <= 1:
+        return boxes
+    keep = []
+    for i, (x1, y1, x2, y2, conf, cid) in enumerate(boxes):
+        area_i = max(1.0, (x2 - x1) * (y2 - y1))
+        contained = False
+        for j, (ox1, oy1, ox2, oy2, _, _) in enumerate(boxes):
+            if i == j:
+                continue
+            area_j = max(1.0, (ox2 - ox1) * (oy2 - oy1))
+            if area_j <= area_i:
+                continue
+            ix1 = max(x1, ox1)
+            iy1 = max(y1, oy1)
+            ix2 = min(x2, ox2)
+            iy2 = min(y2, oy2)
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                if (inter / area_i) >= containment_thr:
+                    contained = True
+                    break
+        if not contained:
+            keep.append((x1, y1, x2, y2, conf, cid))
+    return keep
 
 
 def decode_yolo26_tensor(
@@ -111,7 +142,7 @@ def decode_yolo26_tensor(
             for idx in np.asarray(idxs).reshape(-1).tolist():
                 candidates.append(raw_cands[int(idx)])
 
-    return candidates
+    return filter_contained_boxes(candidates)
 
 
 class DLStreamerEmergencyApp:
@@ -136,7 +167,7 @@ class DLStreamerEmergencyApp:
             raise FileNotFoundError(f"Nie znaleziono modelu OpenVINO: {resolved_model}")
 
         self.device = resolve_openvino_device(device)
-        self.conf_threshold = threshold if threshold is not None else config.BASE_CONF_THRESHOLD
+        self.user_threshold = threshold
         self.grid = tuple(grid)
         self.output_path = output_path
         self.no_show = no_show
@@ -151,6 +182,7 @@ class DLStreamerEmergencyApp:
         self.display_pipeline: Gst.Pipeline | None = None
         self.appsrc = None
         self.fps = 30.0
+        self.is_night = False
 
         self.frame_no = 0
         self.dropped_frames = 0
@@ -166,15 +198,17 @@ class DLStreamerEmergencyApp:
             out_json = json_path or config.OUTPUT_JSON_PATH
             self.json_file = open(out_json, "w", encoding="utf-8", buffering=1)
 
+        # Podajemy RGB do gvainference (YOLO26 z Ultralytics oczekuje kanałów RGB),
+        # a w probe zamieniamy bufor na BGR dla OpenCV i LightBlinkDetector.
         if source.isdigit():
-            src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! video/x-raw,format=BGR"
+            src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! video/x-raw,format=RGB"
         else:
             video_file = Path(source)
             if not video_file.is_file() or video_file.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
                 raise FileNotFoundError(
                     f"Nieprawidłowy plik wideo: {source} (dozwolone: {sorted(ALLOWED_VIDEO_EXTENSIONS)})"
                 )
-            src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
+            src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=RGB"
 
         pipeline_str = (
             f"{src_elem} ! "
@@ -233,7 +267,7 @@ class DLStreamerEmergencyApp:
             assess_every=config.ASSESS_EVERY_N_FRAMES,
             prior=config.PRIOR_EMERGENCY_PROB,
         )
-        self.iou_tracker = IouTracker(max_missing=max(3, int(self.fps / 3)), smooth=0.3)
+        self.iou_tracker = IouTracker(max_missing=max(4, int(self.fps / 2)), smooth=0.35)
 
         if self.output_path is not None:
             self.writer = cv2.VideoWriter(
@@ -244,7 +278,6 @@ class DLStreamerEmergencyApp:
             )
 
         if not self.no_show:
-            # Zachowujemy proporcje wideo i powiększamy okno do min. 1280x720 (jak w cv2)
             scale = max(WINDOW_W / float(W), WINDOW_H / float(H), 1.0)
             disp_w = int(round(W * scale))
             disp_h = int(round(H * scale))
@@ -261,10 +294,11 @@ class DLStreamerEmergencyApp:
 
     def _draw_hud(self, frame: np.ndarray, n_visible: int, emergency: bool) -> None:
         h, w = frame.shape[:2]
+        mode_txt = " | NOC" if self.is_night else ""
         drop_txt = f" | stracone: {self.dropped_frames}" if self.realtime else ""
         hud_text = (
             f"Backend: DLStreamer | Device: {self.device} | "
-            f"FPS: {self.smooth_fps:.1f} | Pojazdy: {n_visible}{drop_txt}"
+            f"FPS: {self.smooth_fps:.1f} | Pojazdy: {n_visible}{mode_txt}{drop_txt}"
         )
 
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -320,13 +354,24 @@ class DLStreamerEmergencyApp:
         try:
             stride = map_info.size // H
             raw_2d = np.frombuffer(map_info.data, dtype=np.uint8).reshape((H, stride))
+            # Bufor przychodzi z videoconvert jako RGB -> konwertujemy do BGR dla OpenCV i detektora świateł
             frame = np.ascontiguousarray(raw_2d[:, : W * 3].reshape((H, W, 3))[:, :, ::-1])
+
+            # Wykrywanie trybu nocnego (jak w detect_video.py) i dynamiczny dobór progu pewności
+            if self.frame_no % 5 == 0:
+                mean_luma = float(np.mean(frame[::4, ::4]))
+                self.is_night = mean_luma < config.NIGHT_BRIGHTNESS_LIMIT
+
+            if self.user_threshold is not None:
+                active_conf = self.user_threshold
+            else:
+                active_conf = config.NIGHT_CONF_THRESHOLD if self.is_night else config.BASE_CONF_THRESHOLD
 
             candidates = []
             for tensor in gva_frame.tensors():
                 dims = tensor.dims() if hasattr(tensor, "dims") else []
                 raw_out = tensor.data()
-                candidates.extend(decode_yolo26_tensor(raw_out, dims, W, H, self.conf_threshold))
+                candidates.extend(decode_yolo26_tensor(raw_out, dims, W, H, active_conf))
 
             detections: list[dict] = []
             raw_boxes: list[tuple[float, float, float, float]] = []
