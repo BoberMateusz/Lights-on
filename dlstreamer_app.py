@@ -1,6 +1,6 @@
 """
 dlstreamer_app.py - potok Intel DL Streamer (GStreamer + gvainference na NPU/GPU)
-z własnym dekodowaniem tensora YOLO26, analizą świateł i podglądem HUD.
+z własnym dekodowaniem tensora YOLO26, analizą świateł i powiększonym podglądem HUD.
 """
 import argparse
 import json
@@ -26,6 +26,9 @@ from pipeline import EmergencyPipeline
 
 Gst.init(None)
 
+DISPLAY_WIDTH = 1280
+DISPLAY_HEIGHT = 720
+
 
 def resolve_openvino_device(requested: str) -> str:
     available = ov.Core().available_devices
@@ -45,7 +48,7 @@ def decode_yolo26_tensor(
     orig_h: int,
     conf_thr: float,
 ) -> list[tuple[float, float, float, float, float, int]]:
-    """Dekoduje spłaszczony tensor wyjściowy YOLO26 z gvainference z użyciem tensor.dims()."""
+    """Dekoduje surowy tensor YOLO26 (N, 6) z gvainference (skalowanie liniowe bez letterbox)."""
     arr = np.asarray(raw_tensor, dtype=np.float32)
     if dims:
         valid_dims = [int(d) for d in dims if int(d) > 0]
@@ -60,10 +63,8 @@ def decode_yolo26_tensor(
             preds = np.expand_dims(preds, axis=0)
 
     in_h, in_w = config.INPUT_SIZE
-    scale = min(in_h / orig_h, in_w / orig_w)
-    new_w, new_h = round(orig_w * scale), round(orig_h * scale)
-    pad_x = (in_w - new_w) / 2.0
-    pad_y = (in_h - new_h) / 2.0
+    scale_x = orig_w / float(in_w)
+    scale_y = orig_h / float(in_h)
 
     candidates = []
     if preds.shape[-1] == 6:
@@ -74,10 +75,10 @@ def decode_yolo26_tensor(
             conf = float(score)
             if cid not in config.TARGET_CLASSES or conf < conf_thr:
                 continue
-            x1 = max(0.0, min(float(orig_w), (float(x1_p) - pad_x) / scale))
-            y1 = max(0.0, min(float(orig_h), (float(y1_p) - pad_y) / scale))
-            x2 = max(0.0, min(float(orig_w), (float(x2_p) - pad_x) / scale))
-            y2 = max(0.0, min(float(orig_h), (float(y2_p) - pad_y) / scale))
+            x1 = max(0.0, min(float(orig_w), float(x1_p) * scale_x))
+            y1 = max(0.0, min(float(orig_h), float(y1_p) * scale_y))
+            x2 = max(0.0, min(float(orig_w), float(x2_p) * scale_x))
+            y2 = max(0.0, min(float(orig_h), float(y2_p) * scale_y))
             if x2 > x1 and y2 > y1:
                 candidates.append((x1, y1, x2, y2, conf, cid))
     else:
@@ -96,10 +97,10 @@ def decode_yolo26_tensor(
         for pred, score, col_i in zip(preds[mask], best_scores[mask], best_col[mask]):
             cx, cy, bw, bh = pred[:4]
             cid = class_ids[int(col_i)]
-            x1 = max(0.0, min(float(orig_w), (float(cx) - float(bw) / 2.0 - pad_x) / scale))
-            y1 = max(0.0, min(float(orig_h), (float(cy) - float(bh) / 2.0 - pad_y) / scale))
-            x2 = max(0.0, min(float(orig_w), (float(cx) + float(bw) / 2.0 - pad_x) / scale))
-            y2 = max(0.0, min(float(orig_h), (float(cy) + float(bh) / 2.0 - pad_y) / scale))
+            x1 = max(0.0, min(float(orig_w), (float(cx) - float(bw) / 2.0) * scale_x))
+            y1 = max(0.0, min(float(orig_h), (float(cy) - float(bh) / 2.0) * scale_y))
+            x2 = max(0.0, min(float(orig_w), (float(cx) + float(bw) / 2.0) * scale_x))
+            y2 = max(0.0, min(float(orig_h), (float(cy) + float(bh) / 2.0) * scale_y))
             if x2 > x1 and y2 > y1:
                 boxes_xywh.append((int(x1), int(y1), int(x2 - x1), int(y2 - y1)))
                 confs.append(float(score))
@@ -175,8 +176,7 @@ class DLStreamerEmergencyApp:
 
         pipeline_str = (
             f"{src_elem} ! "
-            f"gvainference name=infer model={resolved_model} device={self.device} "
-            f"pre-process-config=RESIZE_TYPE=ASPECT_RATIO ! "
+            f"gvainference name=infer model={resolved_model} device={self.device} ! "
             f"fakesink sync={'true' if realtime else 'false'}"
         )
 
@@ -236,10 +236,13 @@ class DLStreamerEmergencyApp:
             )
 
         if not self.no_show:
+            disp_w = max(W, DISPLAY_WIDTH)
+            disp_h = max(H, DISPLAY_HEIGHT)
             disp_str = (
                 f"appsrc name=disp_src is-live=true format=time "
                 f"caps=video/x-raw,format=BGR,width={W},height={H},framerate={fps_n}/{fps_d} ! "
-                f"videoconvert ! ximagesink sync=false"
+                f"videoconvert ! videoscale ! video/x-raw,width={disp_w},height={disp_h} ! "
+                f"ximagesink sync=false"
             )
             self.display_pipeline = Gst.parse_launch(disp_str)
             self.appsrc = self.display_pipeline.get_by_name("disp_src")
