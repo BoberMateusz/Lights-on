@@ -19,8 +19,8 @@ TARGET_CLASSES = {2, 3, 5, 7}
 # =========================================================================
 # 2. CONFIDENCE & DETECTION THRESHOLDS
 # =========================================================================
-BASE_CONF_THRESHOLD = 0.25                       # Nieco niższy próg detekcji łapie karetkę/radiowóz szybciej z daleka
-NIGHT_CONF_THRESHOLD = 0.14
+BASE_CONF_THRESHOLD = 0.18                       # Kompensuje rozciągnięcie 16:9->640x640 w gvainference (łapie auta z daleka w dzień)
+NIGHT_CONF_THRESHOLD = 0.10                      # Obniżony próg w mocnej nocy
 NIGHT_BRIGHTNESS_LIMIT = 75.0
 IOU_NMS_THRESHOLD = 0.45
 CONTAINMENT_THRESHOLD = 0.70
@@ -36,38 +36,38 @@ TRACKER_GHOST_CONFIDENCE = 0.50
 # =========================================================================
 # 4. LIGHT & STROBE ANALYSIS (LightBlinkDetector)
 # =========================================================================
-WINDOW_SECONDS = 1.0                             # Krótsze okno czasowe = szybsza detekcja pierwszych błysków
-GRID_SIZE = (4, 4)                               # Podział wycinka dachu (wiersze, kolumny)
-TOP_MARGIN = 0.16                                # Margines rozszerzenia ramki w górę (dla belki świetlnej)
-MIN_BOX_WIDTH_PX = 30                            # Łapie pojazd nieco wcześniej, gdy zbliża się z daleka
+WINDOW_SECONDS = 1.2                             # Szybka reakcja na pierwsze błyski w dzień i w nocy
+GRID_SIZE = (4, 5)                               # Gęstsza siatka łapie mniejsze koguty z daleka w dzień
+TOP_MARGIN = 0.20                                # Margines rozszerzenia ramki w górę (dla belki świetlnej)
+MIN_BOX_WIDTH_PX = 24                            # Łapie pojazdy wcześniej, gdy dopiero wjeżdżają w kadr
 
-# Progi kolorów HSV (wysoka jasność V nadal odcina niebieskie znaki drogowe i odbicia nieba)
-RED_HSV_LO1 = (0, 110, 185)
+# Progi kolorów HSV (V=145 łapie błyski w jasny dzień; S=85 nadal blokuje blade niebo i szyby)
+RED_HSV_LO1 = (0, 100, 145)
 RED_HSV_HI1 = (10, 255, 255)
-RED_HSV_LO2 = (170, 110, 185)
+RED_HSV_LO2 = (170, 100, 145)
 RED_HSV_HI2 = (180, 255, 255)
 
 BLUE_H_RANGE = (92, 134)                         # Zakres H niebieskiego (bez turkusu i fioletu)
-BLUE_S_MIN = 90
-BLUE_V_MIN = 195
+BLUE_S_MIN = 85
+BLUE_V_MIN = 145
 
-# Progi oceny prawdopodobieństwa (mocniejsze wagi dla prawdziwej belki LED, neutralne dla pojedynczych odblasków)
-P_COUNTERPHASE = 0.95                            # Czerwony/niebieski lub niebieski/niebieski w naprzemiennej fazie
-P_BLUE_MULTI = 0.89                              # Niebieski błyskający w kilku komórkach siatki (prawdziwa belka LED)
-P_SINGLE_BLUE = 0.52                             # Miga tylko 1 niebieska komórka (odblask nie przebije progu)
+# Progi oceny prawdopodobieństwa (Probability / Confidence Level)
+P_COUNTERPHASE = 0.94                            # Czerwony/niebieski lub niebieski/niebieski w naprzemiennej fazie
+P_BLUE_MULTI = 0.88                              # Niebieski błyskający w kilku komórkach siatki (prawdziwa belka LED)
+P_SINGLE_BLUE = 0.62                             # Miga 1 niebieska komórka (w dzień z daleka często widać tylko 1 moduł belki)
 P_RED_ONLY = 0.50                                # Miga tylko czerwony (kierunkowskaz / stop neutralny)
 P_NO_BLINK = 0.45                                # Brak migania szybko wygasza fałszywe piki
 
 # =========================================================================
 # 5. PIPELINE HYSTERESIS & EVIDENCE (EmergencyPipeline)
 # =========================================================================
-DECAY_RATE = 0.985                               # Umiarkowane wygaszanie dowodów po każdej klatce
+DECAY_RATE = 0.985
 EVIDENCE_MIN = -2.5
 EVIDENCE_MAX = 6.0
-CONFIRMED_ON_THRESHOLD = 1.8                     # Szybsze wejście w stan CONFIRMED (~86% pewności)
-CONFIRMED_OFF_THRESHOLD = 0.8                    # Podtrzymuje wykrycie podczas przejazdu pojazdu
-PRIOR_EMERGENCY_PROB = 0.06                      # Nieco wyższy startowy log-odds dla szybszej aktywacji
-ASSESS_EVERY_N_FRAMES = 1                        # Analiza na KAŻDEJ klatce (łapie krótkie impulsy stroboskopu)
+CONFIRMED_ON_THRESHOLD = 2.0                     # Złoty środek (~88% pewności): szybkie wykrycie w dzień bez false positives
+CONFIRMED_OFF_THRESHOLD = 0.85
+PRIOR_EMERGENCY_PROB = 0.06
+ASSESS_EVERY_N_FRAMES = 1                        # Analiza na każdej klatce
 
 # =========================================================================
 # 6. OUTPUT & JSON SETTINGS
