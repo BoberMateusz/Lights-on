@@ -4,9 +4,12 @@ z własnym dekodowaniem tensora YOLO26, analizą świateł, licznikiem straconyc
 """
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
+
+os.environ.setdefault("OV_CACHE_DIR", "/tmp/ov_cache")
 
 import cv2
 import numpy as np
@@ -175,13 +178,9 @@ class DLStreamerEmergencyApp:
                 )
             src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
-        cache_dir = Path("/tmp/ov_cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-
         pipeline_str = (
             f"{src_elem} ! "
-            f"gvainference name=infer model={resolved_model} device={self.device} "
-            f"ie-config=CACHE_DIR={cache_dir} ! "
+            f"gvainference name=infer model={resolved_model} device={self.device} ! "
             f"fakesink sync=false"
         )
 
@@ -243,7 +242,6 @@ class DLStreamerEmergencyApp:
         if not self.no_show:
             disp_w = max(W, DISPLAY_WIDTH)
             disp_h = max(H, DISPLAY_HEIGHT)
-            # max-buffers=1 drop=true zapobiega kolejkowaniu ramek i lagowaniu wyświetlania
             disp_str = (
                 f"appsrc name=disp_src is-live=true max-buffers=1 drop=true format=time "
                 f"caps=video/x-raw,format=RGBA,width={W},height={H},framerate={fps_n}/{fps_d} ! "
@@ -262,7 +260,6 @@ class DLStreamerEmergencyApp:
             f"Auta: {n_visible}{drop_info}"
         )
 
-        # Automatyczne dopasowanie skali czcionki, aby pasek NIGDY nie wyjeżdżał poza szerokość wideo
         font = cv2.FONT_HERSHEY_SIMPLEX
         thickness = 2 if w >= 960 else 1
         font_scale = 0.6
@@ -381,7 +378,6 @@ class DLStreamerEmergencyApp:
 
         self.frame_no += 1
 
-        # Synchronizacja realtime i zliczanie opóźnionych/straconych klatek bez blokowania dekodera
         if self.realtime and self.t_start is not None:
             expected_t = self.t_start + (self.frame_no / max(1.0, self.fps))
             now_after = time.perf_counter()
