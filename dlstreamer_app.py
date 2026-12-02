@@ -38,14 +38,28 @@ def resolve_openvino_device(requested: str) -> str:
     return req
 
 
-def decode_yolo26_tensor(raw_tensor: np.ndarray, orig_w: int, orig_h: int, conf_thr: float) -> list[tuple[float, float, float, float, float, int]]:
-    """Dekoduje surowy tensor wyjściowy YOLO26 (N, 6) lub (84, 8400) z gvainference."""
-    preds = np.squeeze(raw_tensor)
+def decode_yolo26_tensor(
+    raw_tensor: np.ndarray,
+    dims: list[int] | tuple[int, ...],
+    orig_w: int,
+    orig_h: int,
+    conf_thr: float,
+) -> list[tuple[float, float, float, float, float, int]]:
+    """Dekoduje spłaszczony tensor wyjściowy YOLO26 z gvainference z użyciem tensor.dims()."""
+    arr = np.asarray(raw_tensor, dtype=np.float32)
+    if dims:
+        valid_dims = [int(d) for d in dims if int(d) > 0]
+        if valid_dims and int(np.prod(valid_dims)) == arr.size:
+            arr = arr.reshape(valid_dims)
+
+    preds = np.squeeze(arr)
     if preds.ndim == 1:
-        preds = np.expand_dims(preds, axis=0)
+        if preds.size % 6 == 0:
+            preds = preds.reshape((-1, 6))
+        else:
+            preds = np.expand_dims(preds, axis=0)
 
     in_h, in_w = config.INPUT_SIZE
-    # gvainference domyślnie używa pre-proc=ie (rozciągnięcie lub aspect-ratio; sprawdzamy skalę)
     scale = min(in_h / orig_h, in_w / orig_w)
     new_w, new_h = round(orig_w * scale), round(orig_h * scale)
     pad_x = (in_w - new_w) / 2.0
@@ -53,6 +67,7 @@ def decode_yolo26_tensor(raw_tensor: np.ndarray, orig_w: int, orig_h: int, conf_
 
     candidates = []
     if preds.shape[-1] == 6:
+        preds = preds.reshape((-1, 6))
         for row in preds:
             x1_p, y1_p, x2_p, y2_p, score, cid_f = row[:6]
             cid = int(round(float(cid_f)))
@@ -70,6 +85,8 @@ def decode_yolo26_tensor(raw_tensor: np.ndarray, orig_w: int, orig_h: int, conf_
             preds = preds.T
         class_ids = list(config.TARGET_CLASSES)
         class_cols = [4 + cid for cid in class_ids]
+        if preds.shape[1] <= max(class_cols):
+            return candidates
         scores_mat = preds[:, class_cols]
         best_col = np.argmax(scores_mat, axis=1)
         best_scores = scores_mat[np.arange(len(preds)), best_col]
@@ -156,7 +173,6 @@ class DLStreamerEmergencyApp:
                 )
             src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
-        # gvainference z pre-proc-config=VAAPI_SURFACE_SHARING / resize-aspect-ratio=true (letterbox jak w YOLO)
         pipeline_str = (
             f"{src_elem} ! "
             f"gvainference name=infer model={resolved_model} device={self.device} "
@@ -280,11 +296,11 @@ class DLStreamerEmergencyApp:
             raw_2d = np.frombuffer(map_info.data, dtype=np.uint8).reshape((H, stride))
             frame = raw_2d[:, : W * 3].reshape((H, W, 3))
 
-            # Wyciągamy surowy tensor z gvainference i dekodujemy boxy YOLO26
             candidates = []
             for tensor in gva_frame.tensors():
+                dims = tensor.dims() if hasattr(tensor, "dims") else []
                 raw_out = tensor.data()
-                candidates.extend(decode_yolo26_tensor(raw_out, W, H, self.conf_threshold))
+                candidates.extend(decode_yolo26_tensor(raw_out, dims, W, H, self.conf_threshold))
 
             detections: list[dict] = []
             raw_boxes: list[tuple[float, float, float, float]] = []
