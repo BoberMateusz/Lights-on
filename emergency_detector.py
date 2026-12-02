@@ -127,7 +127,6 @@ class LightBlinkDetector:
                    for di in range(3) for dj in range(3))
 
     def _blink_hz(self, sig):
-        """Returns the blink frequency, or 0.0 if the signal is not a real periodic blink."""
         sig = np.asarray(sig, dtype=np.float32)
         n = len(sig)
         if n < 4:
@@ -138,13 +137,10 @@ class LightBlinkDetector:
         if amp < self.min_amp or amp / (hi + 1e-9) < self.min_depth:
             return 0.0
 
-        # A real strobe is ON only part of the time. Always-on (brake light) or
-        # almost-always-off (noise spikes) signals are rejected here.
         duty = float(np.mean(sig > lo + 0.5 * amp))
         if not (self.min_duty <= duty <= self.max_duty):
             return 0.0
 
-        # 1) Edge counting with hysteresis; frequency from the median period.
         on_t, off_t = lo + 0.50 * amp, lo + 0.25 * amp
         state = sig[0] > on_t
         edges = []
@@ -158,13 +154,10 @@ class LightBlinkDetector:
         if len(edges) >= self.min_cycles:
             periods = np.diff(edges) / self.fps
             hz = 1.0 / float(np.median(periods))
-            # A real strobe is regular: random flicker has widely varying periods.
             regular = float(np.std(periods) / (np.mean(periods) + 1e-9)) <= 0.45
             if regular and self.min_hz <= hz <= self.max_hz:
                 return hz
 
-        # 2) Strict spectral fallback (for double-flash patterns): the dominant peak
-        #    must hold most of the in-band power, otherwise white noise passes.
         ac = sig - sig.mean()
         spec = np.abs(np.fft.rfft(ac * np.hanning(n))) ** 2
         freqs = np.fft.rfftfreq(n, d=1.0 / self.fps)
@@ -179,7 +172,6 @@ class LightBlinkDetector:
         return 0.0
 
     def observe(self, frame, box):
-        """Analyzes only the roof zone of the vehicle; upscales small (distant) vehicles."""
         H, W = frame.shape[:2]
         scale = 1.0
         if box is None:
@@ -214,7 +206,7 @@ class LightBlinkDetector:
 
     def assess(self, r_hist, b_hist, blob_hist, box, w_hist=None):
         if len(r_hist) < self.min_history:
-            return 0.5, [], []
+            return 0.5, [], [], None
 
         rows, cols = self.grid
         R = r_hist if isinstance(r_hist, np.ndarray) else np.stack(r_hist)
@@ -242,13 +234,12 @@ class LightBlinkDetector:
                         best[key] = S[:, i, j]
 
         if not blink_cells:
-            return self.p_no_blink, [], []
+            return self.p_no_blink, [], [], None
 
         n_blue = len(sigs_by_color["b"])
         n_red = len(sigs_by_color["r"])
         n_white = len(sigs_by_color["w"])
 
-        # Counter-phase only between DIFFERENT colors (red vs blue, ...).
         min_corr = 0.0
         for c1, c2 in (("r", "b"), ("r", "w"), ("b", "w")):
             s1, s2 = best[c1], best[c2]
@@ -264,10 +255,9 @@ class LightBlinkDetector:
         elif n_blue >= 2 or n_white >= 2:
             p = self.p_blue_multi
         elif n_blue == 1 or n_white >= 1:
-            # A distant vehicle only has room for a single lamp cell.
             p = self.p_blue_small if small else self.p_white_strobe
         elif n_red >= 2:
-            p = self.p_red_roof_multi    # red only: tail/brake lights look like this
+            p = self.p_red_roof_multi
         elif n_red == 1:
             p = self.p_red_only
         else:
@@ -326,36 +316,39 @@ class LightBlinkDetector:
                 hz
             ))
 
-        if not lamps:
+        lightbar_box_2d = None
+        if lamps:
+            min_lx1 = min(l[0] for l in lamps)
+            min_ly1 = min(l[1] for l in lamps)
+            max_lx2 = max(l[2] for l in lamps)
+            max_ly2 = max(l[3] for l in lamps)
+            lightbar_box_2d = [int(min_lx1), int(min_ly1), int(max_lx2), int(max_ly2)]
+        else:
             p = self.p_no_blink
 
-        return p, lamps, blink_cells
+        return p, lamps, blink_cells, lightbar_box_2d
 
 
 def draw_vehicle(frame, v, grid=None):
-    color = (0, 0, 255) if v.state == "CONFIRMED" else (0, 200, 0)
+    # Rysujemy tylko pojazdy potwierdzone jako służbowe / uprzywilejowane
+    if v.state != "CONFIRMED":
+        return
+
+    color = (0, 0, 255)
     x1, y1, x2, y2 = map(int, v.box)
-    if grid is not None and v.analyzed_box is not None:
-        ax1, ay1, ax2, ay2 = v.analyzed_box
-        rows, cols = grid
-        cw, ch = (ax2 - ax1) / cols, (ay2 - ay1) / rows
-        hot = {(i, j): k for i, j, k, _ in v.blink_cells}
-        for i in range(rows):
-            for j in range(cols):
-                c = {"r": (0, 0, 255), "b": (255, 0, 0), "w": (255, 255, 255)}.get(hot.get((i, j)), (80, 80, 80))
-                cv2.rectangle(frame, (int(ax1 + j * cw), int(ay1 + i * ch)),
-                              (int(ax1 + (j + 1) * cw), int(ay1 + (i + 1) * ch)), c, 1)
+
+    # 1. Bounding box pojazdu (Service Vehicle)
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-    label = ("EMERGENCY " if v.state == "CONFIRMED" else "") + \
-            f"#{v.track_id} {100 * v.confidence:.0f}% ({v.confidence_level})"
+    label = f"SERVICE VEHICLE #{v.track_id} {100 * v.confidence:.0f}%"
     cv2.putText(frame, label, (x1, max(15, y1 - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1)
-    for lx1, ly1, lx2, ly2, k, hz in v.lamps:
-        col = {"r": (0, 0, 255), "b": (255, 0, 0), "w": (255, 255, 255)}.get(k, (0, 255, 255))
-        cv2.rectangle(frame, (lx1 - 2, ly1 - 2), (lx2 + 2, ly2 + 2), col, 2)
-        cv2.putText(frame, f"{hz}Hz", (lx1, ly2 + 14),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
 
+    # 2. Bounding box belki świateł (Lightbar)
+    if getattr(v, "lightbar_box_2d", None) is not None:
+        bx1, by1, bx2, by2 = v.lightbar_box_2d
+        cv2.rectangle(frame, (bx1, by1), (bx2, by2), (0, 255, 255), 2)
+        cv2.putText(frame, "LIGHTBAR", (bx1, max(12, by1 - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 255), 1)
 
 class IouTracker:
     def __init__(self, iou_min=0.3, max_missing=0, smooth=0.3):

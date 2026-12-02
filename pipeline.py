@@ -24,6 +24,7 @@ class Vehicle:
     last_p: float = 0.5
     lamps: list = field(default_factory=list)
     blink_cells: list = field(default_factory=list)
+    lightbar_box_2d: list = None  # Dodane pole dla scalonego bounding boxa świateł
     analyzed_box: tuple = None
     first_seen: int = 0
     last_seen: int = 0
@@ -121,7 +122,7 @@ class EmergencyPipeline:
             if (self.frame_idx - v.first_seen) % self.assess_every:
                 continue
 
-            p, v.lamps, v.blink_cells = self.an.assess(
+            p, v.lamps, v.blink_cells, v.lightbar_box_2d = self.an.assess(
                 v.r_hist.window(), v.b_hist.window(), v.blob_hist, obs["box"])
             scored.append([v, p])
 
