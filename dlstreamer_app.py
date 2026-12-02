@@ -320,7 +320,7 @@ class DLStreamerEmergencyApp:
         try:
             stride = map_info.size // H
             raw_2d = np.frombuffer(map_info.data, dtype=np.uint8).reshape((H, stride))
-            frame = raw_2d[:, : W * 3].reshape((H, W, 3))
+            frame = np.ascontiguousarray(raw_2d[:, : W * 3].reshape((H, W, 3))[:, :, ::-1])
 
             candidates = []
             for tensor in gva_frame.tensors():
