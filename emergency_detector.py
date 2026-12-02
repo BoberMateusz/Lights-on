@@ -392,6 +392,19 @@ def draw_vehicle(frame, v, grid=None):
         cv2.putText(frame, f"{hz}Hz", (lx1, ly2 + 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
 
+    if v.state == "CONFIRMED" and v.lamps:
+        mx1 = min(l[0] for l in v.lamps)
+        my1 = min(l[1] for l in v.lamps)
+        mx2 = max(l[2] for l in v.lamps)
+        my2 = max(l[3] for l in v.lamps)
+        cv2.rectangle(frame, (mx1 - 4, my1 - 4), (mx2 + 4, my2 + 4), (0, 255, 255), 2)
+
+    for lx1, ly1, lx2, ly2, k, hz in v.lamps:
+        col = (0, 0, 255) if k == "r" else (255, 0, 0)
+        cv2.rectangle(frame, (lx1 - 2, ly1 - 2), (lx2 + 2, ly2 + 2), col, 2)
+        cv2.putText(frame, f"{hz}Hz", (lx1, ly2 + 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1)
+
 
 class IouTracker:
     """Prosty tracker: łączy boxy z kolejnych klatek po największym IoU.
