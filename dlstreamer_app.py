@@ -201,14 +201,14 @@ class DLStreamerEmergencyApp:
         # Podajemy RGB do gvainference (YOLO26 z Ultralytics oczekuje kanałów RGB),
         # a w probe zamieniamy bufor na BGR dla OpenCV i LightBlinkDetector.
         if source.isdigit():
-            src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! video/x-raw,format=RGB"
+            src_elem = f"v4l2src device=/dev/video{source} ! videoconvert ! video/x-raw,format=BGR"
         else:
             video_file = Path(source)
             if not video_file.is_file() or video_file.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
                 raise FileNotFoundError(
                     f"Nieprawidłowy plik wideo: {source} (dozwolone: {sorted(ALLOWED_VIDEO_EXTENSIONS)})"
                 )
-            src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=RGB"
+            src_elem = f"filesrc location={video_file} ! decodebin3 ! videoconvert ! video/x-raw,format=BGR"
 
         pipeline_str = (
             f"{src_elem} ! "
