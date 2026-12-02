@@ -309,7 +309,7 @@ def main(argv=None):
     args = parse_args(argv)
     if args.backend == "dlstreamer":
         from dlstreamer_app import run_from_args
-        run_from_args(args)
+        run_from_args(args) 
     else:
         run(args)
 
